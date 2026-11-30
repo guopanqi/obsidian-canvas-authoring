@@ -144,27 +144,46 @@
   display: none;
 }
 
-/* Preview sets its own font-size; inherit the node's explicit scaled text size. */
-.canvas-node.canvas-authoring-scaled-text .markdown-preview-view,
-.canvas-node.canvas-authoring-scaled-text .markdown-rendered {
-  --font-text-size: var(--authoring-font-size);
-  font-size: var(--authoring-font-size) !important;
+.canvas-menu .canvas-authoring-card-surface {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(46px, 1fr));
+  align-self: center;
+  padding: 2px;
+  margin-inline: 3px;
+  border-radius: 9px;
+  background: var(--background-secondary);
 }
-.canvas-menu .canvas-authoring-font-scale {
-  min-width: 0;
-  padding: var(--size-4-2);
-  border: none;
-  border-radius: var(--radius-s);
-  background: transparent;
+
+.canvas-authoring-card-surface-thumb {
+  position: absolute;
+  inset: 2px auto 2px 2px;
+  width: calc((100% - 4px) / 2);
+  box-sizing: border-box;
+  border-radius: 7px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  pointer-events: none;
+}
+
+.canvas-authoring-card-surface.is-transparent .canvas-authoring-card-surface-thumb { transform: translateX(100%); }
+
+.canvas-authoring-card-surface > button {
+  position: relative;
+  height: auto;
+  padding: 4px 7px;
+  border: 0;
+  border-radius: 7px;
   box-shadow: none;
-  color: var(--icon-color);
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 1;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
 }
-.canvas-menu .canvas-authoring-font-scale:hover {
-  background: var(--background-modifier-hover);
-  color: var(--icon-color-hover);
+
+.canvas-authoring-card-surface > button:hover,
+.canvas-authoring-card-surface > button[aria-pressed='true'] {
+  background: transparent;
+  color: var(--text-normal);
 }
 
 .modal.canvas-authoring-mermaid-modal {
@@ -251,8 +270,41 @@
   outline-offset: 3px;
 }
 
+.canvas-authoring-mermaid-export-preview {
+  overflow: auto;
+}
+
+.canvas-authoring-arrange-panel {
+  position: absolute;
+  inset-inline-start: 14px;
+  bottom: 14px;
+  z-index: 1000;
+  width: min(340px, calc(100% - 28px));
+  max-height: calc(100% - 28px);
+  overflow: auto;
+  padding: 8px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  box-shadow: var(--shadow-s);
+  font-size: var(--font-ui-small);
+  cursor: default;
+}
+
+.canvas-authoring-arrange-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: var(--font-semibold);
+}
+
+.canvas-authoring-arrange-panel .setting-item { padding: 6px 0; }
+.canvas-authoring-arrange-panel input[type='range'] { width: 80px; }
+
 /* Optional bundled Claude Canvas theme, enabled by plugin setting. */
-body.canvas-authoring-claude-theme .workspace-leaf-content[data-type='canvas'] {
+/* Keep the title bar on the application's own light or dark palette. */
+body.canvas-authoring-claude-theme .workspace-leaf-content[data-type='canvas'] > .view-content {
   color-scheme: light;
   --canvas-background: #fafaf9;
   --canvas-dot-pattern: transparent;

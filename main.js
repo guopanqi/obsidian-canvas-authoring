@@ -22,7 +22,8 @@ module.exports = class CanvasAuthoring extends Plugin {
     this.connectionUpdates = new Map();
     this.editorObservers = new Map();
     this.menuObservers = new Map();
-    this.fontBreakpoints = new Map();
+    this.previousCardColors = new WeakMap();
+    this.cardSurfaceTransitions = new WeakMap();
     this.editorFrames = new WeakSet();
     this.addCommand({id: 'copy-node-link', name: 'Copy node link', checkCallback: checking => {
       const canvas = this.canvas();
@@ -43,7 +44,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       });
       this.jumpToNode(href, source || '');
     }, true);
-    this.addCommand({id: 'copy-content', name: 'Copy', checkCallback: checking => {
+    this.addCommand({id: 'copy-content', name: 'Copy card content', checkCallback: checking => {
       const canvas = this.canvas();
       if (!this.canCopyContent(canvas)) return false;
       if (!checking) this.copyContent(canvas);
@@ -107,6 +108,9 @@ module.exports = class CanvasAuthoring extends Plugin {
       if (!checking) this.pasteGroup(canvas);
       return true;
     }});
+    this.addCommand({id: 'convert-canvas-to-mermaid', name: 'Convert Canvas to Mermaid', callback: () => {
+      this.openMermaidConverter();
+    }});
     this.addCommand({id: 'import-mermaid', name: 'Import Mermaid diagram', checkCallback: checking => {
       const canvas = this.canvas();
       if (!canvas || canvas.readonly) return false;
@@ -140,7 +144,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       return true;
     }});
     this.registerDomEvent(document, 'keydown', event => {
-      if (event.isComposing || event.target.closest?.('.canvas-authoring-font-palette')) return;
+      if (event.isComposing || event.target.closest?.('.canvas-authoring-font-palette, .canvas-authoring-arrange-panel, .canvas-authoring-card-surface')) return;
       if (event.target.closest?.('input, textarea, [contenteditable="true"], .cm-editor')) return;
       // Canvas has its own keyboard scope. Handle duplication before that scope
       // consumes the event; keep the command as a discoverable menu entry.
@@ -156,13 +160,15 @@ module.exports = class CanvasAuthoring extends Plugin {
       if (!node || !['Tab', 'Enter'].includes(event.key)) return;
       if (event.key === 'Enter' && !this.parent(canvas, node)) return;
       event.preventDefault(); event.stopImmediatePropagation();
-      this.add(canvas, node, event.key === 'Tab' ? 'child' : 'sibling');
+      if (event.key === 'Tab') this.add(canvas, node, 'child', this.branchDirection(canvas, node));
+      else this.add(canvas, node, 'sibling');
     }, true);
     this.registerEvent(this.app.workspace.on('canvas:selection-menu', (menu, canvas) => {
-      if (this.canCopyContent(canvas)) menu.addItem(item => item.setTitle('Copy').setIcon('copy').setSection('clipboard')
-        .onClick(() => this.copyContent(canvas))); 
       if (this.canCopy(canvas)) menu.addItem(item => item.setTitle('Copy as Canvas JSON').setIcon('braces').setSection('clipboard')
         .onClick(() => this.copySelection(canvas)));
+      const selection = this.flowchartSelection(canvas);
+      if (selection) menu.addItem(item => item.setTitle('Arrange as Flowchart').setIcon('workflow').setSection('action')
+        .onClick(() => this.arrangeAsFlowchart(canvas, selection)));
       if (this.canDuplicate(canvas)) menu.addItem(item => item.setTitle('Duplicate').setIcon('copy-plus').setSection('action')
         .onClick(() => this.duplicate(canvas)));
     }));
@@ -206,9 +212,12 @@ module.exports = class CanvasAuthoring extends Plugin {
           .onClick(() => this.add(canvas, node, 'next')));
       }
 
+      if (isGroup) {
+        const flowchart = this.flowchartSelection(canvas, [node]);
+        if (flowchart) menu.addItem(item => item.setTitle('Arrange as Flowchart').setIcon('workflow').setSection('action')
+          .onClick(() => this.arrangeAsFlowchart(canvas, flowchart)));
+      }
       const selection = canvas.selection.has(node) ? canvas.selection : [node];
-      menu.addItem(item => item.setTitle('Copy').setIcon('copy').setSection('clipboard')
-        .onClick(() => this.copyContent(canvas, this.selectionData(canvas, selection))));
       menu.addItem(item => item.setTitle(isGroup ? 'Copy link to group' : 'Copy link to card').setIcon('link').setSection('clipboard')
         .onClick(() => this.copyNodeLink(canvas, node)));
       menu.addItem(item => item.setTitle('Copy as Canvas JSON').setIcon('braces').setSection('clipboard')
@@ -534,6 +543,320 @@ module.exports = class CanvasAuthoring extends Plugin {
       new Notice(`Could not paste Canvas content: ${error.message}`);
     }
   }
+  flowchartSelection(canvas, selected = canvas.selection) {
+    if (canvas.readonly) return null;
+    const data = this.selectionData(canvas, selected);
+    const cards = new Set(data.nodes.filter(node => node.type !== 'group').map(node => node.id));
+    return cards.size > 1 && data.edges.some(edge =>
+      cards.has(edge.fromNode) && cards.has(edge.toNode) && !this.isConnection(edge)) ? data : null;
+  }
+  arrangeAsFlowchart(canvas, selection) {
+    this.closeFlowchartAdjustments?.();
+    const doc = canvas.wrapperEl.ownerDocument;
+    const panel = doc.createElement('section');
+    panel.className = 'canvas-authoring-arrange-panel';
+    panel.setAttribute('aria-label', 'Adjust last flowchart arrangement');
+    const header = panel.createDiv({cls: 'canvas-authoring-arrange-heading'});
+    header.createSpan({text: 'Arrange as Flowchart'});
+    const closeButton = header.createEl('button', {cls: 'clickable-icon', attr: {'aria-label': 'Close layout controls'}});
+    setIcon(closeButton, 'x');
+    const status = panel.createDiv({attr: {role: 'status', 'aria-live': 'polite'}});
+    const alert = panel.createDiv({cls: 'canvas-authoring-mermaid-error', attr: {role: 'alert', hidden: ''}});
+    const listeners = new doc.defaultView.AbortController();
+    let revision = 0;
+    let component;
+    let host;
+    let applied = false;
+    let expected = structuredClone(canvas.getData());
+    const canReplaceHistory = typeof canvas.overrideHistory === 'function' &&
+      typeof canvas.requestPushHistory?.run === 'function';
+    const close = () => {
+      revision++;
+      listeners.abort();
+      clearRender();
+      panel.remove();
+      if (applied && !canReplaceHistory) {
+        canvas.requestSave();
+        canvas.requestPushHistory?.run?.();
+      }
+      if (this.closeFlowchartAdjustments === close) this.closeFlowchartAdjustments = undefined;
+    };
+    this.closeFlowchartAdjustments = close;
+    closeButton.addEventListener('click', close);
+    canvas.wrapperEl.appendChild(panel);
+    for (const type of ['pointerdown', 'mousedown', 'click', 'dblclick', 'keydown', 'wheel']) {
+      panel.addEventListener(type, event => event.stopPropagation());
+    }
+    const dismissOutside = event => {
+      if (!panel.contains(event.target)) close();
+    };
+    doc.addEventListener('pointerdown', dismissOutside, {capture: true, signal: listeners.signal});
+    doc.addEventListener('keydown', event => {
+      if (event.key === 'Escape' || !['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) dismissOutside(event);
+      if (event.key === 'Escape' && panel.contains(event.target)) close();
+    }, {capture: true, signal: listeners.signal});
+    const leafEvent = this.app.workspace.on('active-leaf-change', close);
+    listeners.signal.addEventListener('abort', () => this.app.workspace.offref(leafEvent), {once: true});
+
+    const groups = selection.nodes.filter(node => node.type === 'group');
+    const cards = selection.nodes.filter(node => node.type !== 'group');
+    const cardIds = new Set(cards.map(node => node.id));
+    const cardEdges = selection.edges.filter(edge => cardIds.has(edge.fromNode) && cardIds.has(edge.toNode));
+    const flowEdges = cardEdges.filter(edge => !this.isConnection(edge));
+    const connectedIds = new Set(flowEdges.flatMap(edge => [edge.fromNode, edge.toNode]));
+    const connected = cards.filter(node => connectedIds.has(node.id));
+    const attached = new Map();
+    const otherEdges = cardEdges.filter(edge => this.isConnection(edge));
+    const outsideFlow = cards.filter(node => !connectedIds.has(node.id));
+    for (const node of outsideFlow) {
+      const links = otherEdges.filter(edge => edge.fromNode === node.id || edge.toNode === node.id);
+      if (links.length !== 1) continue;
+      const link = links[0];
+      const anchorId = link.fromNode === node.id ? link.toNode : link.fromNode;
+      if (connectedIds.has(anchorId)) attached.set(node.id, anchorId);
+    }
+    const stationary = outsideFlow.filter(node => !attached.has(node.id));
+    let direction = detectFlowchartDirection({nodes: connected, edges: flowEdges});
+    let mode = 'mermaid';
+    let flowSpacing = 1;
+    let branchSpacing = 1;
+    const layouts = new Map();
+    const clearRender = () => {
+      if (component) this.removeChild(component);
+      component = undefined;
+      host?.remove();
+      host = undefined;
+    };
+    const applyLayout = (nodes, edges) => {
+      const live = canvas.getData();
+      if (canvas.readonly || canvas.view?.canvas !== canvas || !sameFlowchartGeometry(expected, live, nodes, edges)) {
+        status.textContent = '';
+        alert.textContent = 'The selected layout changed. Close these controls and run Arrange as Flowchart again.';
+        alert.hidden = false;
+        return false;
+      }
+      const positions = new Map(nodes.map(node => [node.id, node]));
+      const connections = new Map(edges.map(edge => [edge.id, edge]));
+      const next = {
+        ...live,
+        nodes: live.nodes.map(node => {
+          const position = positions.get(node.id);
+          return position ? {...node, x: position.x, y: position.y,
+              ...(node.type === 'group' ? {width: position.width, height: position.height} : {})} : node;
+        }),
+        edges: live.edges.map(edge => {
+          const layout = connections.get(edge.id);
+          return layout ? {...edge, fromSide: layout.fromSide, toSide: layout.toSide} : edge;
+        })
+      };
+      if (JSON.stringify(next) === JSON.stringify(live)) return true;
+      if (!applied) canvas.requestPushHistory?.run?.();
+      canvas.importData(next);
+      if (canReplaceHistory && applied) canvas.overrideHistory();
+      else {
+        canvas.requestSave(canReplaceHistory);
+        if (canReplaceHistory) canvas.requestPushHistory.run();
+      }
+      applied = true;
+      expected = structuredClone(canvas.getData());
+      this.attach();
+      return true;
+    };
+    const update = async () => {
+      const current = ++revision;
+      clearRender();
+      alert.hidden = true;
+      status.textContent = 'Arranging selected cards…';
+      try {
+        if (mode === 'tidy') {
+          const selectedIds = new Set(selection.nodes.map(node => node.id));
+          const obstacles = canvas.getData().nodes.filter(node => node.type !== 'group' && !selectedIds.has(node.id));
+          const nodes = tidyFlowchartCards(cards, obstacles);
+          if (applyLayout([...nodes, ...resizeArrangedGroups(groups, cards, nodes)], selection.edges)) status.textContent = 'Current layout tidied';
+          return;
+        }
+        let layout = layouts.get(direction);
+        if (!layout) {
+          host = panel.createDiv({cls: 'markdown-rendered canvas-authoring-mermaid-measure'});
+          component = new Component();
+          this.addChild(component);
+          const markdown = canvasToMermaid({nodes: [...connected, ...groups], edges: flowEdges}, direction);
+          layout = mermaidToCanvas(unwrapMermaid(markdown));
+          await MarkdownRenderer.render(this.app, markdown, host, canvas.view.file?.path || '', component);
+          if (revision !== current) return;
+          const matched = await this.applyRenderedMermaidLayout(host, direction, layout);
+          if (revision !== current) return;
+          layout.usedMermaidPositions = matched;
+          layouts.set(direction, layout);
+          clearRender();
+        }
+        const positionCards = (main, branches) => {
+          const flow = positionFlowchartCards(connected, layout.nodes, direction, main, branches);
+          return [...flow, ...alignFlowchartAssociations(selection.nodes, flow, attached, stationary)];
+        };
+        const nodes = positionCards(flowSpacing, branchSpacing);
+        const byId = new Map([...nodes, ...stationary].map(node => [node.id, node]));
+        const edges = cardEdges.map(edge => {
+          const from = byId.get(edge.fromNode);
+          const to = byId.get(edge.toNode);
+          const sides = this.isConnection(edge)
+            ? nearbyAssociationSides(from, to, edge)
+            : flowchartConnectionSides(from, to, direction);
+          return {...edge, ...sides, fromEnd: edge.fromEnd ?? 'none', toEnd: edge.toEnd ?? 'arrow'};
+        });
+        if (applyLayout([...nodes, ...stationary, ...resizeArrangedGroups(groups, cards, nodes)], edges)) {
+          status.textContent = `${nodes.length} cards arranged` +
+            (layout.usedMermaidPositions ? '' : ' · Local layout');
+        }
+      } catch (error) {
+        if (revision !== current) return;
+        clearRender();
+        status.textContent = '';
+        alert.textContent = error.message;
+        alert.hidden = false;
+      }
+    };
+    new Setting(panel).setName('Layout').addDropdown(dropdown => dropdown
+      .addOption('mermaid', 'Mermaid layout').addOption('tidy', 'Tidy current layout')
+      .setValue(mode).onChange(value => {
+        mode = value;
+        mermaidControls.hidden = mode === 'tidy';
+        update();
+      }));
+    const mermaidControls = panel.createDiv();
+    new Setting(mermaidControls).setName('Direction').addDropdown(dropdown => dropdown
+      .addOption('LR', 'Left to right').addOption('TD', 'Top to bottom')
+      .setValue(direction).onChange(value => {
+        direction = value;
+        update();
+      }));
+    const addSpacingSlider = (name, setSpacing) => {
+      const setting = new Setting(mermaidControls).setName(name);
+      const valueLabel = setting.controlEl.createSpan({text: '1×'});
+      setting.addSlider(slider => {
+        slider.setLimits(50, 150, 25).setValue(100);
+        slider.sliderEl.setAttribute('aria-label', name);
+        slider.sliderEl.addEventListener('input', () => {
+          const value = slider.sliderEl.valueAsNumber / 100;
+          setSpacing(value);
+          valueLabel.textContent = `${value}×`;
+          if (layouts.has(direction)) update();
+        });
+      });
+    };
+    addSpacingSlider('Main flow spacing', value => { flowSpacing = value; });
+    addSpacingSlider('Branch spacing', value => { branchSpacing = value; });
+    update();
+  }
+  openMermaidConverter(canvas = this.canvas(), position) {
+    const modal = new Modal(this.app);
+    modal.setTitle('Convert Canvas to Mermaid');
+    modal.modalEl.classList.add('canvas-authoring-mermaid-modal');
+    modal.contentEl.createEl('p', {text: 'Paste Canvas JSON to preview the Mermaid flowchart.'});
+    const columns = modal.contentEl.createDiv({cls: 'canvas-authoring-mermaid-columns'});
+    const input = columns.createEl('textarea', {
+      attr: {'aria-label': 'Canvas JSON', rows: '14', spellcheck: 'false'}
+    });
+    const preview = columns.createDiv({cls: 'canvas-authoring-mermaid-preview canvas-authoring-mermaid-export-preview',
+      attr: {'aria-label': 'Mermaid preview', role: 'region'}});
+    const status = modal.contentEl.createDiv({attr: {role: 'status', 'aria-live': 'polite'}});
+    const alert = modal.contentEl.createDiv({cls: 'canvas-authoring-mermaid-error', attr: {role: 'alert', hidden: ''}});
+    let revision = 0;
+    let timer;
+    let component;
+    let source = '';
+    let direction = 'LR';
+    let manualDirection = false;
+    let directionControl;
+    let copy;
+    let add;
+    const clearPreview = () => {
+      revision++;
+      clearTimeout(timer);
+      if (component) this.removeChild(component);
+      component = undefined;
+      preview.empty();
+    };
+    modal.onClose = clearPreview;
+    const controls = modal.contentEl.createDiv();
+    const actions = new Setting(modal.contentEl).addButton(button => {
+      copy = button.setButtonText('Copy Mermaid').setDisabled(true).onClick(async () => {
+        try {
+          await navigator.clipboard.writeText(source);
+          new Notice('Mermaid copied.');
+        } catch (error) {
+          new Notice(`Could not copy Mermaid: ${error.message}`);
+        }
+      });
+    });
+    actions.addButton(button => {
+      add = button.setButtonText('Add to Canvas').setCta().setDisabled(true).onClick(() => {
+        if (!source) return;
+        try {
+          if (!canvas || canvas.readonly || canvas.view?.canvas !== canvas) throw new Error('Open an editable Canvas first.');
+          const box = preview.querySelector('.mermaid svg')?.viewBox?.baseVal;
+          const ratio = box?.width > 0 && box.height > 0 ? box.width / box.height : direction === 'LR' ? 1.6 : 0.7;
+          const width = Math.round(Math.max(320, Math.min(1120, (box?.width || 640) + 48)));
+          const height = Math.round(Math.max(180, Math.min(900, (width - 48) / ratio + 48)));
+          const viewport = canvas.getViewportBBox();
+          const target = position ?? {x: (viewport.minX + viewport.maxX - width) / 2,
+            y: (viewport.minY + viewport.maxY - height) / 2};
+          this.insertGroup(canvas, {nodes: [{id: 'diagram', type: 'text', text: source, x: 0, y: 0, width, height}], edges: []}, target);
+          modal.close();
+        } catch (error) {
+          alert.textContent = error.message;
+          alert.hidden = false;
+        }
+      });
+    });
+    const update = () => {
+      clearPreview();
+      const current = revision;
+      source = '';
+      copy.setDisabled(true);
+      add.setDisabled(true);
+      alert.hidden = true;
+      input.removeAttribute('aria-invalid');
+      const json = input.value.trim();
+      status.textContent = json ? 'Converting Canvas JSON…' : '';
+      if (!json) return;
+      timer = setTimeout(async () => {
+        try {
+          const data = this.parseGroup(json);
+          if (!manualDirection) {
+            direction = detectFlowchartDirection(data);
+            directionControl.setValue(direction);
+          }
+          source = canvasToMermaid(data, direction);
+          const renderedDirection = source.split('\n')[1].endsWith('LR') ? 'Left to right' : 'Top to bottom';
+          status.textContent = `${renderedDirection} · ${data.nodes.length} cards · ${data.edges.length} links`;
+          copy.setDisabled(false);
+          const host = preview.createDiv({cls: 'markdown-rendered'});
+          component = new Component();
+          this.addChild(component);
+          await MarkdownRenderer.render(this.app, source, host, canvas?.view?.file?.path || '', component);
+          if (revision === current) add.setDisabled(!canvas || canvas.readonly);
+        } catch (error) {
+          if (revision !== current) return;
+          status.textContent = '';
+          alert.textContent = error.message;
+          alert.hidden = false;
+          if (!source) input.setAttribute('aria-invalid', 'true');
+        }
+      }, 300);
+    };
+    input.addEventListener('input', update);
+    new Setting(controls).setName('Direction').addDropdown(dropdown => {
+      directionControl = dropdown.addOption('LR', 'Left to right').addOption('TD', 'Top to bottom')
+        .setValue(direction).onChange(value => {
+          direction = value;
+          manualDirection = true;
+          update();
+        });
+    });
+    modal.open();
+    input.focus();
+  }
   importMermaid(canvas, position) {
     const modal = new Modal(this.app);
     modal.setTitle('Import Mermaid diagram');
@@ -565,12 +888,15 @@ module.exports = class CanvasAuthoring extends Plugin {
     let component;
     let pending;
     let importButton;
+    let directionOverride;
+    let directionControl;
     modal.onClose = () => {
       revision++;
       clearTimeout(timer);
       if (component) this.removeChild(component);
       component = undefined;
     };
+    const controls = modal.contentEl.createDiv();
     new Setting(modal.contentEl).addButton(button => {
       importButton = button.setButtonText('Import').setCta().setDisabled(true).onClick(() => {
         if (!pending) return;
@@ -584,7 +910,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       });
     });
 
-    input.addEventListener('input', () => {
+    const update = () => {
       const current = ++revision;
       clearTimeout(timer);
       pending = undefined;
@@ -598,12 +924,20 @@ module.exports = class CanvasAuthoring extends Plugin {
       input.removeAttribute('aria-invalid');
       const source = input.value.trim();
       message.textContent = source ? 'Checking Mermaid source…' : 'Paste Mermaid source to see a preview.';
+      directionControl.setDisabled(true);
       if (!source) return;
       timer = setTimeout(async () => {
         let kind = '';
         try {
-          const body = unwrapMermaid(source);
-          const direction = body.match(/^(?:flowchart|graph)[ \t]+(TB|TD|BT|LR|RL)\b/)?.[1];
+          let body = unwrapMermaid(source);
+          const header = /^(flowchart|graph)([ \t]+)(TB|TD|BT|LR|RL)\b/;
+          const originalDirection = body.match(header)?.[3];
+          const direction = originalDirection && (directionOverride ?? (['LR', 'RL'].includes(originalDirection) ? 'LR' : 'TD'));
+          directionControl.setDisabled(!direction);
+          if (direction) {
+            directionControl.setValue(direction);
+            body = body.replace(header, (_, kind, space) => kind + space + direction);
+          }
           const mindMap = /^mindmap\b/.test(body);
           kind = mindMap ? 'Mind map' : direction ? `Flowchart (${direction})` : '';
           const data = this.parseGroup(JSON.stringify(mindMap ? mindMapToCanvas(body) : mermaidToCanvas(body)));
@@ -627,9 +961,11 @@ module.exports = class CanvasAuthoring extends Plugin {
               throw new Error(renderError || 'Could not render a Mermaid flowchart.');
             }
           }
+          data.nodes = this.fitImportedMermaidCards(canvas, data.nodes, direction, matched);
+          if (data.mermaidGroups) addMermaidGroups(data);
           renderCanvasImportPreview(preview, data);
           pending = data;
-          message.textContent = `${kind} · ${data.nodes.length} cards · ${data.edges.length} links` +
+          message.textContent = `${kind} · ${data.nodes.filter(node => node.type !== 'group').length} cards · ${data.edges.length} links` +
             (!mindMap && !matched ? ' · Using automatic Canvas placement.' : '');
           importButton.setDisabled(false);
         } catch (error) {
@@ -638,9 +974,52 @@ module.exports = class CanvasAuthoring extends Plugin {
           showError(kind ? `${kind}: preview unavailable` : 'Mermaid input could not be read', error.message);
         }
       }, 300);
+    };
+    new Setting(controls).setName('Flowchart direction').addDropdown(dropdown => {
+      directionControl = dropdown.addOption('TD', 'Top to bottom').addOption('LR', 'Left to right')
+        .setDisabled(true).onChange(value => {
+          directionOverride = value;
+          update();
+        });
+    });
+    input.addEventListener('input', () => {
+      directionOverride = undefined;
+      update();
     });
     modal.open();
     input.focus();
+  }
+  fitImportedMermaidCards(canvas, nodes, direction, matched) {
+    const doc = canvas.wrapperEl.ownerDocument;
+    const probe = doc.createElement('div');
+    probe.className = 'canvas-authoring-text-measure';
+    const styles = doc.defaultView.getComputedStyle(canvas.wrapperEl);
+    const fontSize = parseFloat(styles.getPropertyValue('--font-text-size')) || 16;
+    Object.assign(probe.style, {
+      boxSizing: 'border-box', height: 'auto', padding: '14px 18px',
+      fontFamily: styles.getPropertyValue('--font-text').trim() || 'sans-serif',
+      fontSize: `${fontSize}px`, lineHeight: '1.6',
+      whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'
+    });
+    const measure = doc.createElement('canvas').getContext('2d');
+    doc.body.appendChild(probe);
+    try {
+      if (measure) measure.font = `${fontSize}px ${probe.style.fontFamily}`;
+      const cards = nodes.map(node => {
+        const longest = node.text.split('\n').reduce((max, line) =>
+          Math.max(max, measure?.measureText(line).width ?? line.length * fontSize), 0);
+        // Keep the renderer's wrapping width when we have real diagram coordinates.
+        const width = Math.ceil(matched ? Math.max(120, node.width) : Math.max(120, Math.min(360, longest + 48)));
+        probe.style.width = `${width}px`;
+        probe.textContent = node.text;
+        const height = Math.max(56, Math.ceil(probe.scrollHeight + 12));
+        return {...node, width, height};
+      });
+      const boxes = nodes.map((node, i) => ({...node, id: `N${i + 1}`}));
+      return positionFlowchartCards(cards, boxes, direction, 1, 1, true);
+    } finally {
+      probe.remove();
+    }
   }
   async applyRenderedMermaidLayout(host, direction, data) {
     const doc = host.ownerDocument;
@@ -765,6 +1144,20 @@ module.exports = class CanvasAuthoring extends Plugin {
       return d.toNode === node.id && this.isConnection(d);
     });
     return incoming.length === 1 ? canvas.nodes.get(incoming[0].getData().fromNode) : null;
+  }
+  branchDirection(canvas, node) {
+    const opposite = {top: 'bottom', right: 'left', bottom: 'top', left: 'right'};
+    const incoming = [];
+    const outgoing = new Set();
+    for (const edge of canvas.edges.values()) {
+      const data = edge.getData();
+      if (!this.isConnection(data)) continue;
+      if (data.toNode === node.id) incoming.push(data);
+      if (data.fromNode === node.id && Object.hasOwn(opposite, data.fromSide)) outgoing.add(data.fromSide);
+    }
+    if (incoming.length === 1) return opposite[incoming[0].toSide] ?? 'right';
+    if (incoming.length === 0 && outgoing.size === 1) return outgoing.values().next().value;
+    return 'right';
   }
   add(canvas, source, kind, direction = 'right') {
     if (!canvas) return;
@@ -955,6 +1348,8 @@ module.exports = class CanvasAuthoring extends Plugin {
             menu.items.splice(firstCreationIndex + 1, 0, annotation);
           }
         }
+        menu.addItem(item => item.setTitle('Convert Canvas to Mermaid…').setIcon('git-branch').setSection('clipboard')
+          .onClick(() => plugin.openMermaidConverter(this, position)));
         menu.addItem(item => item.setTitle('Import Mermaid diagram…').setIcon('git-branch').setSection('clipboard')
           .onClick(() => plugin.importMermaid(this, position)));
         menu.addItem(item => item.setTitle('Paste Canvas JSON').setIcon('clipboard-paste').setSection('clipboard')
@@ -980,26 +1375,6 @@ module.exports = class CanvasAuthoring extends Plugin {
     let data = node.getData();
     const el = node.nodeEl;
     if (!el) return;
-    const fontScale = data.type === 'text' ? (data.fontScale ?? 1) : 1;
-    if (!Number.isFinite(fontScale) || fontScale <= 0) throw new Error('fontScale must be a positive number.');
-    const baseFont = parseFloat(el.ownerDocument.defaultView.getComputedStyle(node.canvas.wrapperEl).getPropertyValue('--font-text-size'));
-    const fontSize = `${baseFont * fontScale}px`;
-    if (data.type === 'text') {
-      el.classList.add('canvas-authoring-scaled-text');
-      el.style.setProperty('--authoring-font-size', fontSize);
-      el.style.setProperty('--font-text-size', fontSize);
-      el.style.fontSize = fontSize;
-      if (!this.fontBreakpoints.has(node)) {
-        const original = node.updateBreakpoint;
-        const wrapped = function() {
-          const scale = this.getData().fontScale ?? 1;
-          return original.call(this, this.canvas.zoom + Math.log2(scale) > this.canvas.zoomBreakpoint || this.isEditing);
-        };
-        node.updateBreakpoint = wrapped;
-        this.fontBreakpoints.set(node, {original, wrapped});
-      }
-      node.updateBreakpoint();
-    }
     el.classList.toggle('canvas-authoring-transparent', data.color === 'transparent');
     const emptyTransparentText = data.type === 'text' && data.color === 'transparent' && !data.text?.trim();
     el.classList.toggle('canvas-authoring-empty-text', emptyTransparentText);
@@ -1038,7 +1413,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       const doc = iframe.contentDocument;
       if (!doc?.head) continue;
       let style = doc.getElementById('canvas-authoring-editor-surface');
-      if (!themeSurface && fontScale === 1) { style?.remove(); iframe.classList.remove('canvas-authoring-surface-ready'); continue; }
+      if (!themeSurface) { style?.remove(); iframe.classList.remove('canvas-authoring-surface-ready'); continue; }
       if (!style) {
         style = doc.createElement('style');
         style.id = 'canvas-authoring-editor-surface';
@@ -1070,8 +1445,7 @@ module.exports = class CanvasAuthoring extends Plugin {
         html, body, .markdown-source-view, .cm-editor, .cm-scroller, .cm-gutters { background-color: transparent !important; }
         body, .markdown-source-view, .cm-content, .cm-line { color: ${ink} !important; }
         .cm-cursor { border-left-color: ${ink} !important; }`;
-      const css = (themeSurface ? themeCss : '') + `\n:root, body, .markdown-source-view, .cm-editor { --font-text-size: ${fontSize} !important; }\n.markdown-source-view, .cm-content { font-size: ${fontSize} !important; }`;
-      if (style.textContent !== css) style.textContent = css;
+      if (style.textContent !== themeCss) style.textContent = themeCss;
       iframe.classList.add('canvas-authoring-surface-ready');
     }
   }
@@ -1083,23 +1457,21 @@ module.exports = class CanvasAuthoring extends Plugin {
     canvas.requestSave();
     this.paintNode(node);
   }
-  fontScaleMenu(node, event) {
-    const menu = new Menu();
-    this.populateFontScales(menu, node);
-    menu.showAtMouseEvent(event);
-  }
-  populateFontScales(menu, node) {
-    for (const scale of [1, 3, 5]) menu.addItem(choice => choice.setTitle(`Font scale: ${scale}×`).setSection('font-size')
-      .setChecked((node.getData().fontScale ?? 1) === scale).onClick(() => {
-        const data = {...node.getData()};
-        if (scale === 1) delete data.fontScale;
-        else data.fontScale = scale;
-        node.setData(data);
-        this.paintNode(node);
-        node.render();
-        node.canvas.requestSave();
-        this.syncStyleButton(node.canvas, node.canvas.view);
-      }));
+  setCardSurface(canvas, node, transparent) {
+    const data = {...node.getData()};
+    if ((data.color === 'transparent') === transparent) return;
+    if (transparent) {
+      this.previousCardColors.set(node, data.color);
+      data.color = 'transparent';
+    } else {
+      const previous = this.previousCardColors.get(node);
+      if (previous) data.color = previous;
+      else delete data.color;
+    }
+    this.cardSurfaceTransitions.set(node, {transparent, started: Date.now()});
+    node.setData(data);
+    this.paintNode(node);
+    canvas.requestSave();
   }
   toggleFontPalette(canvas, node, button, keyboard) {
     const wasOpen = this.fontPalette?.button === button;
@@ -1267,7 +1639,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       this.fontPalette.close();
     }
     let button = toolbar.querySelector('.canvas-authoring-style');
-    if (!node || node.getData().type !== 'text') { button?.remove(); toolbar.querySelector('.canvas-authoring-font-scale')?.remove(); return; }
+    if (!node || node.getData().type !== 'text') { button?.remove(); toolbar.querySelector('.canvas-authoring-card-surface')?.remove(); return; }
     if (!button) {
       button = document.createElement('button');
       button.className = 'clickable-icon canvas-authoring-style';
@@ -1287,23 +1659,49 @@ module.exports = class CanvasAuthoring extends Plugin {
       });
       toolbar.appendChild(button);
     }
-    let scaleButton = toolbar.querySelector('.canvas-authoring-font-scale');
-    if (!scaleButton) {
-      scaleButton = toolbar.ownerDocument.createElement('button');
-      scaleButton.className = 'clickable-icon canvas-authoring-font-scale';
-      scaleButton.type = 'button';
-      scaleButton.title = 'Font scale';
-      scaleButton.setAttribute('aria-label', 'Font scale');
-      scaleButton.addEventListener('pointerdown', event => event.stopPropagation());
-      scaleButton.addEventListener('click', event => {
-        event.stopPropagation();
-        const current = this.selected(canvas);
-        if (current?.getData().type === 'text') this.fontScaleMenu(current, event);
-      });
-      toolbar.appendChild(scaleButton);
+    let surface = toolbar.querySelector('.canvas-authoring-card-surface');
+    if (!surface) {
+      surface = toolbar.ownerDocument.createElement('div');
+      surface.className = 'canvas-authoring-card-surface';
+      surface.setAttribute('role', 'group');
+      surface.setAttribute('aria-label', 'Card style');
+      surface.createSpan({cls: 'canvas-authoring-card-surface-thumb', attr: {'aria-hidden': 'true'}});
+      surface.addEventListener('pointerdown', event => event.stopPropagation());
+      surface.addEventListener('keydown', event => event.stopPropagation());
+      for (const [label, transparent] of [['Card', false], ['Text', true]]) {
+        const option = surface.ownerDocument.createElement('button');
+        option.type = 'button';
+        option.textContent = label;
+        option.addEventListener('click', event => {
+          event.stopPropagation();
+          const current = this.selected(canvas);
+          if (!canvas.readonly && current?.getData().type === 'text') {
+            this.setCardSurface(canvas, current, transparent);
+            this.syncStyleButton(canvas, view);
+          }
+        });
+        surface.appendChild(option);
+      }
+      toolbar.appendChild(surface);
     }
-    const label = `${node.getData().fontScale ?? 1}×`;
-    if (scaleButton.textContent !== label) scaleButton.textContent = label;
+    const transparent = node.getData().color === 'transparent';
+    surface.classList.toggle('is-transparent', transparent);
+    const thumb = surface.querySelector('.canvas-authoring-card-surface-thumb');
+    const transition = this.cardSurfaceTransitions.get(node);
+    if (transition?.transparent === transparent && surface.lastSurfaceTransition !== transition &&
+        Date.now() - transition.started < 220 &&
+        !surface.ownerDocument.defaultView.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      surface.lastSurfaceTransition = transition;
+      for (const animation of thumb.getAnimations()) animation.cancel();
+      thumb.animate([
+        {transform: transparent ? 'translateX(0)' : 'translateX(100%)'},
+        {transform: transparent ? 'translateX(100%)' : 'translateX(0)'}
+      ], {duration: 170, easing: 'ease-in-out'});
+    }
+    for (const [index, option] of [...surface.querySelectorAll('button')].entries()) {
+      option.setAttribute('aria-pressed', String(transparent === Boolean(index)));
+      option.disabled = canvas.readonly;
+    }
   }
   // Reuse native hit testing, pan, cancellation and the empty-space creation menu.
   // Only this gesture's edge ends differ from the native flow connector.
@@ -1451,17 +1849,9 @@ module.exports = class CanvasAuthoring extends Plugin {
     document.body.classList.toggle('canvas-authoring-claude-theme', this.settings.claudeCanvasTheme);
   }
   onunload() {
+    this.closeFlowchartAdjustments?.();
     this.fontPalette?.close();
     document.body.classList.remove('canvas-authoring-claude-theme');
-    for (const [node, {original, wrapped}] of this.fontBreakpoints) {
-      if (node.updateBreakpoint === wrapped) node.updateBreakpoint = original;
-      node.nodeEl.classList.remove('canvas-authoring-scaled-text');
-      node.nodeEl.style.removeProperty('--authoring-font-size');
-      node.nodeEl.style.removeProperty('--font-text-size');
-      node.nodeEl.style.removeProperty('font-size');
-      if (!node.destroyed) node.render();
-    }
-    this.fontBreakpoints.clear();
     for (const observer of this.menuObservers.values()) observer.disconnect();
     this.menuObservers.clear();
     for (const observer of this.editorObservers.values()) observer.disconnect();
@@ -1486,7 +1876,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       if (canvas.handlePaste === wrapped) canvas.handlePaste = original;
     }
     this.pasteHandlers.clear();
-    document.querySelectorAll('.canvas-authoring-style, .canvas-authoring-new-note, .canvas-authoring-font-scale').forEach(el => el.remove());
+    document.querySelectorAll('.canvas-authoring-style, .canvas-authoring-new-note, .canvas-authoring-card-surface').forEach(el => el.remove());
     document.querySelectorAll('.canvas-authoring-transparent-choice, .canvas-authoring-empty-placeholder').forEach(el => el.remove());
     document.querySelectorAll('.canvas-authoring-empty-text').forEach(el => el.classList.remove('canvas-authoring-empty-text'));
     document.querySelectorAll('.canvas-authoring-transparent, .canvas-authoring-font-color').forEach(el => {
@@ -1531,21 +1921,31 @@ function mermaidToCanvas(source) {
   const header = body.match(/^(?:flowchart|graph)[ \t]+(TB|TD|BT|LR|RL)(?:[ \t]*(?:\r?\n|;|$))/);
   if (!header) throw new Error('Expected mindmap or a flowchart with direction TD, TB, BT, LR, or RL. Only flowcharts and mind maps can be imported.');
   const direction = header[1];
+  const firstBodyLine = header[0].split('\n').length;
   body = body.slice(header[0].length);
   const nodes = new Map();
+  const groups = [];
+  const stack = [];
+  const membership = new Map();
   const edges = [];
   // Consume complete node and edge labels before looking for statement separators.
-  const nodePattern = /([\p{L}\p{N}_][\p{L}\p{N}_-]*?)(?=-->|---|<-->|==>|-\.->|[\s;[({]|$)(?:(?:\[\[("[^"]*"|[^\]\n]+)\]\]|\[("[^"]*"|[^\]\n]+)\]|\(\(("[^"]*"|[^)\n]+)\)\)|\(("[^"]*"|[^)\n]+)\)|\{("[^"]*"|[^}\n]+)\}))?/uy;
+  const nodePattern = /([\p{L}\p{N}_][\p{L}\p{N}_-]*?)(?=-->|---|<-->|==>|-\.->|--[ \t]|-\.[ \t]|[\s;[({]|$)(?:(?:\[\[("[^"]*"|[^\]\n]+)\]\]|\[("[^"]*"|[^\]\n]+)\]|\(\(("[^"]*"|[^)\n]+)\)\)|\(("[^"]*"|[^)\n]+)\)|\{("[^"]*"|[^}\n]+)\}))?/uy;
   const connector = /(<-->|-->|---|==>|-\.->)(?:[ \t]*\|([^|\r\n]*)\|)?/y;
+  const labeledConnector = /--[ \t]+("[^"\r\n]*"|[^";\r\n]+?)[ \t]+(-->|---)|-\.[ \t]+("[^"\r\n]*"|[^";\r\n]+?)[ \t]+(\.->|\.-)/y;
   let cursor = 0;
   const skipSpaces = () => {
     while (/[ \t\r]/.test(body[cursor] || '')) cursor++;
   };
   const fail = () => {
-    const line = body.slice(0, cursor).split('\n').length + 1;
+    const line = firstBodyLine + body.slice(0, cursor).split('\n').length - 1;
     throw new Error(`Unsupported Mermaid syntax near line ${line} of the diagram. Use simple flowchart nodes and links.`);
   };
-  const clean = text => text.trim().replace(/^"(.*)"$/, '$1').replace(/<br\s*\/?>/gi, '\n');
+  const clean = text => text.trim().replace(/^"(.*)"$/, '$1').replace(/<br\s*\/?>/gi, '\n')
+    .replace(/#(\d+);/g, (entity, digits) => {
+      const code = Number(digits);
+      return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
+        ? String.fromCodePoint(code) : entity;
+    });
   const readNode = () => {
     nodePattern.lastIndex = cursor;
     const match = nodePattern.exec(body);
@@ -1554,6 +1954,7 @@ function mermaidToCanvas(source) {
     const [, id, ...labels] = match;
     const label = labels.find(value => value !== undefined);
     if (label !== undefined || !nodes.has(id)) nodes.set(id, label === undefined ? id : clean(label));
+    if (stack.length && (label !== undefined || !membership.has(id))) membership.set(id, stack.at(-1));
     return id;
   };
   while (cursor < body.length) {
@@ -1566,26 +1967,48 @@ function mermaidToCanvas(source) {
     if (body[cursor] === ';' || body[cursor] === '\n') { cursor++; continue; }
     if (cursor === body.length) break;
 
+    const declaration = /(?:subgraph[ \t]+([^;\r\n]+)|end|direction[ \t]+(?:TB|TD|BT|LR|RL)|(?:classDef|class|style|linkStyle)[ \t]+[^;\r\n]+)(?=[ \t]*(?:[;\r\n]|$))/y;
+    declaration.lastIndex = cursor;
+    const control = declaration.exec(body);
+    if (control) {
+      if (control[1]) {
+        const title = control[1].replace(/[ \t]+%%.*$/, '').trim();
+        const named = title.match(/^[^\s\[]+\s*\[(.*)\]$/);
+        stack.push(groups.length);
+        groups.push({label: clean(named?.[1] ?? title), parent: stack.at(-2) ?? null});
+      } else if (control[0].trim() === 'end') {
+        if (!stack.length) fail();
+        stack.pop();
+      } else if (control[0].startsWith('direction') && !stack.length) {
+        fail();
+      }
+      cursor = declaration.lastIndex;
+      continue;
+    }
+
     let fromNode = readNode();
     while (cursor < body.length) {
       skipSpaces();
       if (cursor === body.length || body[cursor] === ';' || body[cursor] === '\n' || body.startsWith('%%', cursor)) break;
-      connector.lastIndex = cursor;
-      const link = connector.exec(body);
+      connector.lastIndex = labeledConnector.lastIndex = cursor;
+      const inlineLabel = labeledConnector.exec(body);
+      const link = inlineLabel ?? connector.exec(body);
       if (!link) fail();
-      cursor = connector.lastIndex;
+      cursor = inlineLabel ? labeledConnector.lastIndex : connector.lastIndex;
       skipSpaces();
       const toNode = readNode();
-      const [, arrow, label] = link;
+      const arrow = inlineLabel ? (link[2] ?? link[4]) : link[1];
+      const label = inlineLabel ? (link[1] ?? link[3]) : link[2];
       edges.push({
         id: String(edges.length), fromNode, toNode,
         fromEnd: arrow === '<-->' ? 'arrow' : 'none',
-        toEnd: arrow === '---' ? 'none' : 'arrow',
+        toEnd: arrow === '---' || arrow === '.-' ? 'none' : 'arrow',
         ...(label === undefined ? {} : {label: clean(label)})
       });
       fromNode = toNode;
     }
   }
+  if (stack.length) throw new Error('A Mermaid subgraph is missing its closing end.');
   if (!nodes.size) throw new Error('The flowchart contains no cards.');
 
   const outgoing = new Map([...nodes.keys()].map(id => [id, []]));
@@ -1702,7 +2125,34 @@ function mermaidToCanvas(source) {
       [edge.fromSide, edge.toSide] = dy >= 0 ? ['bottom', 'top'] : ['top', 'bottom'];
     }
   }
-  return {nodes: cards, edges};
+  const mermaidGroups = groups.map((group, index) => ({
+    ...group,
+    members: [...membership].filter(([, owner]) => owner === index).map(([id]) => id)
+  }));
+  return {nodes: cards, edges, mermaidGroups};
+}
+
+function addMermaidGroups(data) {
+  const cards = new Map(data.nodes.map(node => [node.id, node]));
+  const {mermaidGroups} = data;
+  const members = mermaidGroups.map(group => group.members.map(id => cards.get(id)));
+  const frames = [];
+  for (let index = mermaidGroups.length - 1; index >= 0; index--) {
+    const {label, parent} = mermaidGroups[index];
+    const children = members[index];
+    if (!children.length) continue;
+    const x = Math.min(...children.map(node => node.x)) - 24;
+    const y = Math.min(...children.map(node => node.y)) - 32;
+    let id = `mermaid-group-${index}`;
+    while (cards.has(id)) id += '-';
+    const frame = {id, type: 'group', label, x, y,
+      width: Math.max(...children.map(node => node.x + node.width)) - x + 24,
+      height: Math.max(...children.map(node => node.y + node.height)) - y + 24};
+    cards.set(id, frame);
+    frames.push(frame);
+    if (parent !== null) members[parent].push(frame);
+  }
+  data.nodes = [...frames.reverse(), ...data.nodes];
 }
 
 function unwrapMermaid(source) {
@@ -1777,8 +2227,16 @@ function mindMapToCanvas(body) {
 
 function orthogonalCanvasPath(a, b, fromSide, toSide) {
   const vertical = side => side === 'top' || side === 'bottom';
-  if (fromSide === 'bottom' && toSide === 'left' && b.x > a.x && b.y > a.y) {
-    return `M ${a.x} ${a.y} L ${a.x} ${b.y} L ${b.x} ${b.y}`;
+  const outward = {top: -1, left: -1, bottom: 1, right: 1};
+  if (vertical(fromSide) !== vertical(toSide)) {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    if (vertical(fromSide) && dy * outward[fromSide] >= 0 && dx * outward[toSide] <= 0) {
+      return `M ${a.x} ${a.y} L ${a.x} ${b.y} L ${b.x} ${b.y}`;
+    }
+    if (!vertical(fromSide) && dx * outward[fromSide] >= 0 && dy * outward[toSide] <= 0) {
+      return `M ${a.x} ${a.y} L ${b.x} ${a.y} L ${b.x} ${b.y}`;
+    }
   }
   const midX = (a.x + b.x) / 2;
   const midY = (a.y + b.y) / 2;
@@ -1787,7 +2245,7 @@ function orthogonalCanvasPath(a, b, fromSide, toSide) {
     : `M ${a.x} ${a.y} L ${midX} ${a.y} L ${midX} ${b.y} L ${b.x} ${b.y}`;
 }
 
-function renderCanvasImportPreview(container, data) {
+function renderCanvasImportPreview(container, data, frameNodes = data.nodes) {
   const doc = container.ownerDocument;
   const svgNode = (tag, attrs, parent) => {
     const element = doc.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -1795,11 +2253,17 @@ function renderCanvasImportPreview(container, data) {
     parent.appendChild(element);
     return element;
   };
-  const minX = Math.min(...data.nodes.map(node => node.x)) - 24;
-  const minY = Math.min(...data.nodes.map(node => node.y)) - 24;
-  const width = Math.max(...data.nodes.map(node => node.x + node.width)) - minX + 24;
-  const height = Math.max(...data.nodes.map(node => node.y + node.height)) - minY + 24;
+  const minX = Math.min(...frameNodes.map(node => node.x)) - 24;
+  const minY = Math.min(...frameNodes.map(node => node.y)) - 24;
+  const width = Math.max(...frameNodes.map(node => node.x + node.width)) - minX + 24;
+  const height = Math.max(...frameNodes.map(node => node.y + node.height)) - minY + 24;
   const svg = svgNode('svg', {viewBox: `${minX} ${minY} ${width} ${height}`, width: '100%', height: '100%', preserveAspectRatio: 'xMidYMid meet', role: 'img', 'aria-label': 'Canvas import layout'}, container);
+  for (const group of data.nodes.filter(node => node.type === 'group')) {
+    const {x, y, width, height, label} = group;
+    svgNode('rect', {x, y, width, height, rx: 4, fill: 'var(--background-secondary)',
+      'fill-opacity': 0.5, stroke: 'var(--background-modifier-border)'}, svg);
+    svgNode('text', {x: x + 8, y: y + 19, 'font-size': 14, fill: 'var(--text-muted)'}, svg).textContent = label;
+  }
   const markerId = `canvas-preview-arrow-${crypto.randomUUID()}`;
   const marker = svgNode('marker', {id: markerId, markerWidth: 7, markerHeight: 7, refX: 7, refY: 3.5, orient: 'auto-start-reverse'}, svgNode('defs', {}, svg));
   svgNode('path', {d: 'M 0 0 L 7 3.5 L 0 7 z', fill: 'var(--text-muted)'}, marker);
@@ -1829,7 +2293,7 @@ function renderCanvasImportPreview(container, data) {
         'stroke-width': 5, 'paint-order': 'stroke'}, svg).textContent = edge.label;
     }
   }
-  for (const {x, y, width, height, text} of data.nodes) {
+  for (const {x, y, width, height, text} of data.nodes.filter(node => node.type !== 'group')) {
     svgNode('rect', {x, y, width, height, rx: 4, fill: 'var(--background-primary)', stroke: 'var(--background-modifier-border)'}, svg);
     const frame = svgNode('foreignObject', {x, y, width, height}, svg);
     const label = doc.createElement('div');
@@ -1837,4 +2301,265 @@ function renderCanvasImportPreview(container, data) {
     label.textContent = text;
     frame.appendChild(label);
   }
+}
+
+function detectFlowchartDirection({nodes, edges}) {
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  let horizontal = 0;
+  let vertical = 0;
+  for (const {fromNode, toNode} of edges) {
+    if (fromNode === toNode) continue;
+    const from = byId.get(fromNode);
+    const to = byId.get(toNode);
+    if (!from || !to) continue;
+    const dx = Math.abs(to.x + to.width / 2 - from.x - from.width / 2);
+    const dy = Math.abs(to.y + to.height / 2 - from.y - from.height / 2);
+    if (dx >= dy) horizontal++;
+    else vertical++;
+  }
+  return horizontal >= vertical ? 'LR' : 'TD';
+}
+
+function canvasToMermaid({nodes, edges}, preferredDirection) {
+  if (!nodes.length) throw new Error('Select at least one card.');
+  const ids = new Map(nodes.map((node, i) => [node.id, `N${i + 1}`]));
+  const links = edges.filter(edge => ids.has(edge.fromNode) && ids.has(edge.toNode));
+  const direction = preferredDirection ?? detectFlowchartDirection({nodes, edges: links});
+  const escapeLabel = value => String(value).replace(/\s+/g, ' ').trim()
+    .replace(/[#"<>&|`\[\]{}]/g, char => `#${char.charCodeAt(0)};`);
+  const lines = ['```mermaid', `flowchart ${direction}`];
+  // Canvas groups are spatial frames. The smallest containing group owns each node.
+  const area = node => node.width * node.height;
+  const groups = nodes.filter(node => node.type === 'group').sort((a, b) => area(a) - area(b));
+  const children = new Map([[undefined, []], ...groups.map(group => [group, []])]);
+  for (const node of nodes) {
+    const owner = groups.find(group => group !== node && (node.type !== 'group' || area(group) > area(node)) &&
+      node.x >= group.x && node.y >= group.y &&
+      node.x + node.width <= group.x + group.width && node.y + node.height <= group.y + group.height);
+    children.get(owner).push(node);
+  }
+  const declare = (node, indent) => {
+    const id = ids.get(node.id);
+    if (node.type === 'group') {
+      lines.push(`${indent}subgraph ${id}["${escapeLabel(node.label || 'Group')}"]`);
+      for (const child of children.get(node)) declare(child, indent + '  ');
+      lines.push(`${indent}end`);
+      return;
+    }
+    const label = node.text ?? node.file ?? node.url ?? '';
+    lines.push(`${indent}${id}["${String(label).split(/\r?\n/).map(escapeLabel).join('<br/>') || 'Untitled'}"]`);
+  };
+  for (const node of children.get(undefined)) declare(node, '  ');
+  for (const edge of links) {
+    const fromArrow = edge.fromEnd === 'arrow';
+    const toArrow = (edge.toEnd ?? 'arrow') === 'arrow';
+    const arrow = fromArrow && toArrow ? '<-->' : fromArrow ? '<--' : toArrow ? '-->' : '---';
+    const label = edge.label ? `|"${escapeLabel(edge.label)}"|` : '';
+    // Reverse source-only arrows so the output also works with parsers that accept only forward arrows.
+    if (arrow === '<--') lines.push(`  ${ids.get(edge.toNode)} -->${label} ${ids.get(edge.fromNode)}`);
+    else lines.push(`  ${ids.get(edge.fromNode)} ${arrow}${label} ${ids.get(edge.toNode)}`);
+  }
+  return [...lines, '```'].join('\n');
+}
+
+function positionFlowchartCards(cards, layout, direction, flowSpacing, branchSpacing, compact = false) {
+  const byId = new Map(layout.map(node => [node.id, node]));
+  const boxes = cards.map((_, i) => byId.get(`N${i + 1}`));
+  const centers = boxes.map(box => ({x: box.x + box.width / 2, y: box.y + box.height / 2}));
+  let scale = 1;
+  let minimumX = 0;
+  let minimumY = 0;
+  // Grow the layout only enough to separate cards, without changing its proportions.
+  for (let i = 0; i < cards.length; i++) {
+    for (let j = i + 1; j < cards.length; j++) {
+      const dx = Math.abs(centers[i].x - centers[j].x);
+      const dy = Math.abs(centers[i].y - centers[j].y);
+      const halfWidth = (cards[i].width + cards[j].width) / 2;
+      const halfHeight = (cards[i].height + cards[j].height) / 2;
+      const scaleX = dx ? (halfWidth + 24) / dx : Infinity;
+      const scaleY = dy ? (halfHeight + 24) / dy : Infinity;
+      const gapScale = Math.min(scaleX, scaleY);
+      if (!Number.isFinite(gapScale)) throw new Error('Mermaid placed two cards at the same position.');
+      // Keep each pair separated on the axis that needs the least room.
+      if (scaleX <= scaleY) minimumX = Math.max(minimumX, (halfWidth + 4) / dx);
+      else minimumY = Math.max(minimumY, (halfHeight + 4) / dy);
+      scale = Math.max(scale, gapScale);
+    }
+  }
+  const horizontal = direction === 'LR';
+  const baseScale = compact ? 1 : scale;
+  const scaleX = Math.max(minimumX, baseScale * (horizontal ? flowSpacing : branchSpacing));
+  const scaleY = Math.max(minimumY, baseScale * (horizontal ? branchSpacing : flowSpacing));
+  const positioned = cards.map((card, i) => ({
+    ...card, x: centers[i].x * scaleX - card.width / 2, y: centers[i].y * scaleY - card.height / 2
+  }));
+  const center = (nodes, position, size) =>
+    (Math.min(...nodes.map(node => node[position])) + Math.max(...nodes.map(node => node[position] + node[size]))) / 2;
+  const dx = center(cards, 'x', 'width') - center(positioned, 'x', 'width');
+  const dy = center(cards, 'y', 'height') - center(positioned, 'y', 'height');
+  return positioned.map(node => ({...node, x: Math.round(node.x + dx), y: Math.round(node.y + dy)}));
+}
+
+function flowchartConnectionSides(from, to, direction) {
+  if (from === to) return {fromSide: 'right', toSide: 'bottom'};
+  const dx = to.x + to.width / 2 - from.x - from.width / 2;
+  const dy = to.y + to.height / 2 - from.y - from.height / 2;
+  const horizontal = direction === 'LR' ? Math.abs(dx) >= 1 : Math.abs(dy) < 1;
+  const [fromSide, toSide] = horizontal
+    ? (dx >= 0 ? ['right', 'left'] : ['left', 'right'])
+    : (dy >= 0 ? ['bottom', 'top'] : ['top', 'bottom']);
+  return {fromSide, toSide};
+}
+
+function tidyFlowchartCards(cards, obstacles) {
+  const tolerance = 16;
+  const gap = 12;
+  const positions = cards.map(card => ({...card}));
+  for (const [axis, size] of [['x', 'width'], ['y', 'height']]) {
+    const center = card => card[axis] + card[size] / 2;
+    const sorted = [...positions].sort((a, b) => center(a) - center(b));
+    for (let start = 0; start < sorted.length;) {
+      let end = start + 1;
+      while (end < sorted.length && center(sorted[end]) - center(sorted[start]) <= tolerance) end++;
+      if (end - start > 1) {
+        const target = center(sorted[start + Math.floor((end - start - 1) / 2)]);
+        for (let i = start; i < end; i++) sorted[i][axis] = Math.round(target - sorted[i][size] / 2);
+      }
+      start = end;
+    }
+  }
+  const placed = [...obstacles];
+  const overlaps = (card, other) => card.x < other.x + other.width + gap &&
+    card.x + card.width + gap > other.x && card.y < other.y + other.height + gap &&
+    card.y + card.height + gap > other.y;
+  // Keep the first cards in reading order as anchors and move the later ones only as needed.
+  for (const card of [...positions].sort((a, b) => a.y - b.y || a.x - b.x)) {
+    if (placed.some(other => overlaps(card, other))) {
+      const candidates = placed.flatMap(other => [
+        {...card, x: other.x - card.width - gap}, {...card, x: other.x + other.width + gap},
+        {...card, y: other.y - card.height - gap}, {...card, y: other.y + other.height + gap}
+      ]);
+      const distance = candidate => Math.abs(candidate.x - card.x) + Math.abs(candidate.y - card.y);
+      candidates.sort((a, b) => distance(a) - distance(b));
+      const available = candidates.find(candidate => !placed.some(other => overlaps(candidate, other)));
+      if (available) Object.assign(card, available);
+    }
+    placed.push(card);
+  }
+  return positions;
+}
+
+function nearbyAssociationSides(from, to, edge) {
+  const existing = {fromSide: edge.fromSide ?? 'right', toSide: edge.toSide ?? 'left'};
+  if (from === to) return existing;
+  const anchors = node => ({
+    left: [node.x, node.y + node.height / 2, -1, 0],
+    right: [node.x + node.width, node.y + node.height / 2, 1, 0],
+    top: [node.x + node.width / 2, node.y, 0, -1],
+    bottom: [node.x + node.width / 2, node.y + node.height, 0, 1]
+  });
+  let best = existing;
+  let shortest = Infinity;
+  for (const [fromSide, [x, y, ax, ay]] of Object.entries(anchors(from))) {
+    for (const [toSide, [tx, ty, bx, by]] of Object.entries(anchors(to))) {
+      if (ax === bx && ay === by) continue;
+      const dx = tx - x;
+      const dy = ty - y;
+      if (dx * ax + dy * ay < 0 || dx * bx + dy * by > 0) continue;
+      const distance = Math.abs(dx) + Math.abs(dy);
+      if (distance < shortest || (distance === shortest && fromSide === existing.fromSide && toSide === existing.toSide)) {
+        shortest = distance;
+        best = {fromSide, toSide};
+      }
+    }
+  }
+  return best;
+}
+
+function alignFlowchartAssociations(originals, flow, attached, stationary) {
+  const originalById = new Map(originals.map(node => [node.id, node]));
+  const placedById = new Map(flow.map(node => [node.id, node]));
+  const center = (node, horizontal) => horizontal ? node.x + node.width / 2 : node.y + node.height / 2;
+  const lanes = new Map();
+  for (const [id, anchorId] of attached) {
+    const node = originalById.get(id);
+    const originalAnchor = originalById.get(anchorId);
+    const dx = center(node, true) - center(originalAnchor, true);
+    const dy = center(node, false) - center(originalAnchor, false);
+    const side = Math.abs(dx) > Math.abs(dy) ? (dx < 0 ? 'left' : 'right') : (dy < 0 ? 'top' : 'bottom');
+    const key = JSON.stringify([anchorId, side]);
+    if (!lanes.has(key)) lanes.set(key, {anchor: placedById.get(anchorId), side, cards: []});
+    lanes.get(key).cards.push(node);
+  }
+  const gap = 36;
+  const result = [];
+  const occupied = [...flow, ...stationary];
+  for (const {anchor, side, cards} of lanes.values()) {
+    const across = side === 'top' || side === 'bottom';
+    const backwards = side === 'top' || side === 'left';
+    const size = across ? 'width' : 'height';
+    const depth = across ? 'height' : 'width';
+    const cross = across ? 'x' : 'y';
+    const along = across ? 'y' : 'x';
+    cards.sort((a, b) => center(a, across) - center(b, across));
+    const span = cards.reduce((length, card) => length + card[size], gap * (cards.length - 1));
+    let cursor = center(anchor, across) - span / 2;
+    const row = cards.map(card => {
+      const placed = {...card, [cross]: Math.round(cursor),
+        [along]: Math.round(backwards ? anchor[along] - gap - card[depth] : anchor[along] + anchor[depth] + gap)};
+      cursor += card[size] + gap;
+      return placed;
+    });
+    for (;;) {
+      let shift = 0;
+      for (const card of row) for (const other of occupied) {
+        if (card[cross] >= other[cross] + other[size] + 12 || card[cross] + card[size] + 12 <= other[cross] ||
+            card[along] >= other[along] + other[depth] + 12 || card[along] + card[depth] + 12 <= other[along]) continue;
+        shift = Math.max(shift, backwards ? card[along] + card[depth] + 12 - other[along]
+          : other[along] + other[depth] + 12 - card[along]);
+      }
+      if (!shift) break;
+      for (const card of row) card[along] += backwards ? -Math.ceil(shift) : Math.ceil(shift);
+    }
+    result.push(...row);
+    occupied.push(...row);
+  }
+  return result;
+}
+
+function resizeArrangedGroups(groups, cards, moved) {
+  const movedById = new Map(moved.map(node => [node.id, node]));
+  const area = node => node.width * node.height;
+  const contains = (frame, node) => node.x >= frame.x && node.y >= frame.y &&
+    node.x + node.width <= frame.x + frame.width && node.y + node.height <= frame.y + frame.height;
+  const ordered = [...groups].sort((a, b) => area(a) - area(b));
+  const resized = new Map();
+  for (const group of ordered) {
+    const members = [...cards, ...ordered.filter(child => area(child) < area(group))]
+      .filter(node => contains(group, node));
+    if (!members.some(node => movedById.has(node.id) || resized.has(node.id))) continue;
+    const placed = members.map(node => movedById.get(node.id) ?? resized.get(node.id) ?? node);
+    const x = Math.min(...placed.map(node => node.x)) - 24;
+    const y = Math.min(...placed.map(node => node.y)) - 32;
+    resized.set(group.id, {...group, x, y,
+      width: Math.max(...placed.map(node => node.x + node.width)) - x + 24,
+      height: Math.max(...placed.map(node => node.y + node.height)) - y + 24});
+  }
+  // Include unchanged frames so switching modes restores their original bounds.
+  return groups.map(group => resized.get(group.id) ?? group);
+}
+
+function sameFlowchartGeometry(expected, live, nodes, edges) {
+  const value = (item, key) => item[key] ?? (key === 'fromEnd' ? 'none' : key === 'toEnd' ? 'arrow' : undefined);
+  const matches = (before, after, targets, keys) => {
+    const oldById = new Map(before.map(item => [item.id, item]));
+    const newById = new Map(after.map(item => [item.id, item]));
+    return targets.every(({id}) => {
+      const old = oldById.get(id);
+      const current = newById.get(id);
+      return old && current && keys.every(key => value(old, key) === value(current, key));
+    });
+  };
+  return matches(expected.nodes, live.nodes, nodes, ['x', 'y', 'width', 'height']) &&
+    matches(expected.edges, live.edges, edges, ['fromNode', 'toNode', 'fromSide', 'toSide', 'fromEnd', 'toEnd']);
 }
