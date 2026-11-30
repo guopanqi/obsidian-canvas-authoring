@@ -34,7 +34,8 @@ For a right-angle mind map connector, set both `"fromEnd": "none"` and `"toEnd":
 
 要画思维导图折线，在连线上同时设置 `"fromEnd": "none"` 和 `"toEnd": "none"`。Canvas Authoring 根据这两个原生箭头字段把连线显示为直角折线。
 
-Example text node / 文字节点示例
+<details>
+<summary>Example text node / 文字节点示例</summary>
 
 ```json
 {
@@ -50,6 +51,8 @@ Example text node / 文字节点示例
 }
 ```
 
+</details>
+
 ## More features / 更多功能
 
 | English | 中文 |
@@ -58,21 +61,18 @@ Example text node / 文字节点示例
 | **Copy and paste across apps.** Copy card content to other apps. Paste external text into a new card that sizes to the content, with supported rich text converted to Markdown. | **跨应用复制和粘贴。** 把卡片内容复制到其他应用，或将外部文字粘贴为自动调整初始尺寸的卡片。受支持的富文本格式会转换为 Markdown。 |
 | **Export and import Canvas data.** Copy selected nodes or a group as JSON, then paste it back as a new copy with its layout and internal links. | **导出与导入 Canvas 数据。** 将选区或分组复制为 JSON，再粘贴为新副本，保留布局和内部连线。 |
 | **Links to specific cards.** Paste a jump link into a note or another card to open the target Canvas and focus a specific node or group. | **跳转到指定卡片。** 把跳转链接贴到笔记或其他卡片，点击即可打开目标 Canvas 并定位到指定节点或分组。 |
-| **Import Mermaid diagrams.** Open **Import Mermaid diagram** from the canvas context menu or command palette. Paste a flowchart (TD, TB, BT, LR, or RL) or mind map, with or without a Mermaid code fence. Review the Canvas preview and fix any highlighted errors in the source before importing editable cards and connections. | **导入 Mermaid 图表。** 从画布空白处的右键菜单或命令面板打开 **Import Mermaid diagram**。粘贴流程图（TD、TB、BT、LR 或 RL）或思维导图，可带或不带 Mermaid 代码块。查看 Canvas 预览并在源码中修正高亮提示的错误，再导入可编辑的卡片和连线。 |
-| **Export Mermaid diagrams.** Open **Convert Canvas to Mermaid**, paste Canvas JSON, and preview the diagram. You can copy the Mermaid source or add it to the current Canvas as a text card. The flowchart keeps selected standalone cards, arrow directions, and edge labels, and exports Canvas groups as subgraphs. | **导出 Mermaid 图表。** 打开 **Convert Canvas to Mermaid**，粘贴 Canvas JSON 并预览图表。可以复制 Mermaid 源码，也可以将它作为文字卡片放入当前 Canvas。导出的流程图会保留选区里的独立卡片、箭头方向和连线标签，并把 Canvas 分组导出为子图。 |
-| **Arrange flowcharts.** Select connected cards or a group and choose **Arrange as Flowchart**. Adjust direction and spacing from the controls at the bottom left. Choose **Tidy current layout** to make smaller adjustments to the existing arrangement. | **排列流程图。** 选中相连的卡片或分组，再选择 **Arrange as Flowchart**。可在左下角调整方向和间距，也可选择 **Tidy current layout** 小幅整理现有布局。 |
+| **Import Mermaid diagrams.** Turn Mermaid flowcharts and mind maps into editable Canvas cards and connections. | **导入 Mermaid 图表。** 将 Mermaid 流程图和思维导图变成可编辑的 Canvas 卡片与连线。 |
+| **Export Mermaid diagrams.** Preview a Mermaid flowchart from Canvas data, then copy it or add it to the board. | **导出 Mermaid 图表。** 将 Canvas 数据转为 Mermaid 流程图，预览后可复制源码或放回白板。 |
+| **Arrange flowcharts.** Organize connected cards, then fine-tune the direction and spacing on the board. | **排列流程图链接的节点。** 整理相连的卡片，并在白板上微调方向和间距。 |
 
 ### Mind map shortcuts / 思维导图快捷键
 
 | English | 中文 |
 | --- | --- |
-| **Tab** adds a child card with a right-angle connector and continues in the branch direction when it can be determined. Select one text or file card first. | **Tab** 添加子节点，并用直角折线连接。能判断分支方向时，会沿该方向继续。先选中一张文字或文件卡片。 |
-| **Enter** adds a sibling card from the same parent. Select a card with exactly one arrowless incoming connection. | **Enter** 从同一个上级节点展开同级节点。先选中只有一条无箭头入线的卡片。 |
-| **Directional follow-up.** Run **Add follow-up node** to add a card with an arrow. Set a shortcut under **Settings → Hotkeys**. | **带箭头的后续节点。** 运行 **Add follow-up node**，创建带箭头的新卡片。可在 **设置 → 快捷键** 中为它绑定按键。 |
+| **Tab** adds a child to a selected text or file card, following the branch direction when known. | 选中文字或文件卡片后，按 **Tab** 沿现有分支方向添加子节点。 |
+| **Enter** adds a sibling when the selected card has exactly one arrowless incoming link. | 当前卡片只有一条无箭头入线时，按 **Enter** 添加同级节点。 |
 
-Use these keys while a card is selected and you are outside text editing.
-
-选中卡片并退出文字编辑后，即可使用这些快捷键。
+Exit text editing before using these shortcuts. 使用快捷键前请退出文字编辑。
 
 ## Installation / 安装
 
@@ -85,13 +85,13 @@ Use these keys while a card is selected and you are outside text editing.
 
 | English | 中文 |
 | --- | --- |
-| Hover over a card edge to reveal the green branch handle beside the native connector. Click it to branch or drag it to connect to an existing card. Drop it on empty space to choose what to create. | 悬停在卡片边缘时，原生连接点旁会出现绿色分支点。点击可添加子节点，也可以拖到已有卡片建立关联，或拖到空白处选择要创建的卡片类型。 |
-| Select a text card and use **Text color** or the **Card / Text** switch on its floating toolbar. Right-click empty space to find **Add annotation** below **Add card**. | 选中文字卡片后，在浮动工具栏调整 **Text color** 或切换 **Card / Text**。右键点击空白处，**Add annotation** 位于 **Add card** 下方。 |
-| To change the appearance, open **Settings → Canvas Authoring** and toggle **Claude Canvas theme**. | 要切换外观，打开 **设置 → Canvas Authoring**，切换 **Claude Canvas theme**。 |
-| To edit Canvas data with an agent, use **Copy node data** or **Copy group data** to copy JSON. Use **Paste content from clipboard** to import the edited JSON as a new copy. File cards carry vault references. | 要与 Agent 协作编辑画板，先用 **Copy node data** 或 **Copy group data** 获取 JSON，再用 **Paste content from clipboard** 将修改后的 JSON 导入为新副本。文件卡片携带仓库内的引用。 |
+| Hover over a card edge. Click the green handle to add a branch or drag it to connect cards. | 悬停在卡片边缘，点击绿点添加分支，或拖动它连接卡片。 |
+| Select a text card to find **Text color** and **Card / Text** in its toolbar. Right-click empty space to add an annotation. | 选中文字卡片后，可在工具栏调整 **Text color** 或切换 **Card / Text**。右键点击空白处可添加备注。 |
+| Use **Add follow-up node** in the command palette to add a card with an arrow. | 在命令面板运行 **Add follow-up node**，添加带箭头的后续节点。 |
+| Use **Copy as Canvas JSON** on a selection and **Paste Canvas JSON** on empty space. | 右键选区使用 **Copy as Canvas JSON**，再右键画布空白处使用 **Paste Canvas JSON**。 |
 
 ## Compatibility / 兼容性
 
-Canvas Authoring works with Obsidian’s built-in Canvas and requires Obsidian 1.13.0 or later. It uses internal Canvas APIs, so check editing and clipboard behavior after an Obsidian upgrade. Cards and connections remain in the `.canvas` file when the plugin is disabled. Plugin-specific styling and precise node jumps require the plugin.
+Requires Obsidian 1.13.0 or later. Cards and connections remain in the Canvas file when the plugin is disabled.
 
-Canvas Authoring 基于 Obsidian 原生 Canvas，需要 Obsidian 1.13.0 或更高版本。插件使用 Canvas 内部接口，升级 Obsidian 后建议检查编辑和剪贴板功能。停用插件后，卡片与连线仍保存在 `.canvas` 文件中。插件提供的外观与精确节点跳转需要启用插件。
+需要 Obsidian 1.13.0 或更高版本。停用插件后，卡片和连线仍保存在 Canvas 文件里。
