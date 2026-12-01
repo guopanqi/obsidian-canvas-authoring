@@ -28,7 +28,7 @@ Keep the standard `nodes` and `edges` arrays. Add these optional values directly
 | Field / 字段 | English | 中文 |
 | --- | --- | --- |
 | `"color": "transparent"` | Hides the card background and border. This is an extra value for the existing `color` field. | 隐藏卡片底色和边框。这是已有 `color` 字段的扩展值。 |
-| `"fontColor": "3"` | Sets the text color. Use a palette slot string from `"1"` to `"6"`. Omit the field for the default text color. | 设置文字颜色。使用 `"1"` 到 `"6"` 的调色板编号字符串。省略此字段时使用默认文字颜色。 |
+| `"textColor": "3"` | Sets the text color. Use a palette slot string from `"1"` to `"6"`. Omit the field for the default text color. | 设置文字颜色。使用 `"1"` 到 `"6"` 的调色板编号字符串。省略此字段时使用默认文字颜色。 |
 
 For a right-angle mind map connector, set both `"fromEnd": "none"` and `"toEnd": "none"` on the edge. Canvas Authoring uses these standard arrow settings to render the connector as a right angle.
 
@@ -47,7 +47,7 @@ For a right-angle mind map connector, set both `"fromEnd": "none"` and `"toEnd":
   "height": 120,
   "text": "Ideas / 想法",
   "color": "transparent",
-  "fontColor": "3"
+  "textColor": "3"
 }
 ```
 

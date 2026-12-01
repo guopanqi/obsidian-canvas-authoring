@@ -1,6 +1,13 @@
 const { Plugin, Component, Notice, Menu, Modal, Setting, PluginSettingTab, setIcon, setTooltip, MarkdownRenderer, htmlToMarkdown } = require('obsidian');
 
-const DEFAULT_SETTINGS = { claudeCanvasTheme: true };
+const DEFAULT_SETTINGS = {
+  claudeCanvasTheme: true,
+  claudeCanvasGridDots: false,
+  flowLineStyle: 'native',
+  mindMapHandles: true,
+  connectionHandleMode: 'hover'
+};
+const FLOW_LINE_STYLES = {native: 'Obsidian curve', mermaid: 'Mermaid-style'};
 const BRANCH_PLACEMENT = { spacing: 1.45, cornerClearance: 0.8, allowedOverlap: 0.4 };
 
 function branchPlacement(length, diameter) {
@@ -9,14 +16,30 @@ function branchPlacement(length, diameter) {
   return {center, outside: center < diameter * (1 - allowedOverlap)};
 }
 
+function getTextColor(data) {
+  return data.textColor ?? data.fontColor;
+}
+
+function withCurrentTextColor(data) {
+  if (!Object.hasOwn(data, 'fontColor')) return data;
+  const {fontColor, ...node} = data;
+  if (node.textColor == null && fontColor != null) node.textColor = fontColor;
+  return node;
+}
+
 // Canvas's runtime API is internal; keep access to it in this small adapter.
 module.exports = class CanvasAuthoring extends Plugin {
   async onload() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    delete this.settings.connectionLineStyle;
+    if (!Object.hasOwn(FLOW_LINE_STYLES, this.settings.flowLineStyle)) {
+      this.settings.flowLineStyle = DEFAULT_SETTINGS.flowLineStyle;
+    }
     this.addSettingTab(new CanvasAuthoringSettingTab(this.app, this));
     this.updateThemeClass();
     this.patched = new Map();
     this.controls = new Map();
+    this.selectionHandles = new Map();
     this.creationMenus = new Map();
     this.pasteHandlers = new Map();
     this.connectionUpdates = new Map();
@@ -223,6 +246,13 @@ module.exports = class CanvasAuthoring extends Plugin {
       menu.addItem(item => item.setTitle('Copy as Canvas JSON').setIcon('braces').setSection('clipboard')
         .onClick(() => isGroup ? this.copyGroup(canvas, node) : this.copySelection(canvas, selection)));
     }));
+    const syncSelectedHandles = event => {
+      if (this.settings.connectionHandleMode !== 'selection') return;
+      const canvas = this.canvas();
+      if (canvas?.wrapperEl?.contains(event.target)) this.syncSelectionHandles(canvas);
+    };
+    this.registerDomEvent(document, 'click', syncSelectedHandles);
+    this.registerDomEvent(document, 'keyup', syncSelectedHandles);
     this.registerInterval(window.setInterval(() => this.attach(), 250));
     this.attach();
   }
@@ -504,7 +534,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       for (const key of ['fromSide', 'toSide']) if (e[key] !== undefined && !['top','right','bottom','left'].includes(e[key])) fail('Invalid edge side.');
       for (const key of ['fromEnd', 'toEnd']) if (e[key] !== undefined && !['none','arrow'].includes(e[key])) fail('Invalid arrow type.');
     }
-    return data;
+    return {...data, nodes: data.nodes.map(withCurrentTextColor)};
   }
   insertGroup(canvas, data, position) {
     if (canvas.readonly) throw new Error('The canvas is read-only.');
@@ -1119,7 +1149,7 @@ module.exports = class CanvasAuthoring extends Plugin {
     }
     const freshId = () => crypto.randomUUID().replaceAll('-', '').slice(0, 16);
     const remap = new Map(originals.map(n => [n.id, freshId()]));
-    const copies = originals.map(n => ({...n, id: remap.get(n.id), x: n.x + dx, y: n.y + dy}));
+    const copies = originals.map(n => ({...withCurrentTextColor(n), id: remap.get(n.id), x: n.x + dx, y: n.y + dy}));
     // Copy internal edges only, regardless of arrow type. Never graft onto an external flow.
     const edges = data.edges.filter(e => ids.has(e.fromNode) && ids.has(e.toNode))
       .map(e => ({...e, id: freshId(), fromNode: remap.get(e.fromNode), toNode: remap.get(e.toNode)}));
@@ -1218,6 +1248,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       this.patchTextPaste(canvas);
       this.syncStyleButton(canvas, leaf.view);
       this.syncControls(canvas);
+      this.syncSelectionHandles(canvas);
       for (const edge of canvas.edges.values()) {
         if (this.patched.has(edge)) {
           this.draw(edge);
@@ -1398,9 +1429,9 @@ module.exports = class CanvasAuthoring extends Plugin {
       observer.observe(node.containerEl, {childList: true, subtree: true});
       this.editorObservers.set(node, observer);
     }
-    const fontColor = data.fontColor;
-    el.classList.toggle('canvas-authoring-font-color', Boolean(fontColor));
-    if (fontColor) el.style.setProperty('--authoring-font-color', /^[1-6]$/.test(fontColor) ? `var(--canvas-color-${fontColor})` : fontColor);
+    const textColor = getTextColor(data);
+    el.classList.toggle('canvas-authoring-font-color', Boolean(textColor));
+    if (textColor) el.style.setProperty('--authoring-font-color', /^[1-6]$/.test(textColor) ? `var(--canvas-color-${textColor})` : textColor);
     else el.style.removeProperty('--authoring-font-color');
     // Canvas editors live in same-origin iframes; outer snippet selectors cannot reach them.
     const themeSurface = el.ownerDocument.defaultView.getComputedStyle(el).getPropertyValue('--claude-note-surface').trim();
@@ -1429,7 +1460,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       (node.contentEl || node.containerEl).appendChild(inkProbe);
       const ink = el.ownerDocument.defaultView.getComputedStyle(inkProbe).color;
       inkProbe.remove();
-      const muted = fontColor ? ink : outerStyle.getPropertyValue('--text-muted').trim();
+      const muted = textColor ? ink : outerStyle.getPropertyValue('--text-muted').trim();
       const themeCss = `:root, body, .markdown-source-view, .cm-editor, .cm-content, .cm-line {
           color-scheme: light;
           --background-primary: ${surface} !important;
@@ -1449,10 +1480,11 @@ module.exports = class CanvasAuthoring extends Plugin {
       iframe.classList.add('canvas-authoring-surface-ready');
     }
   }
-  setFontColor(canvas, node, color) {
+  setTextColor(canvas, node, color) {
     const data = {...node.getData()};
-    if (color) data.fontColor = color;
-    else delete data.fontColor;
+    delete data.fontColor;
+    if (color) data.textColor = color;
+    else delete data.textColor;
     node.setData(data);
     canvas.requestSave();
     this.paintNode(node);
@@ -1508,7 +1540,7 @@ module.exports = class CanvasAuthoring extends Plugin {
     let selected;
     for (const [name, color] of colors) {
       const swatch = doc.createElement('div');
-      const active = node.getData().fontColor === color;
+      const active = getTextColor(node.getData()) === color;
       swatch.className = 'canvas-color-picker-item canvas-authoring-font-swatch';
       const ink = color ? `var(--canvas-color-${color})` : 'var(--text-normal)';
       swatch.style.setProperty('--canvas-color', ink);
@@ -1523,7 +1555,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       if (active) selected = swatch;
       swatch.addEventListener('click', event => {
         event.stopPropagation();
-        if (!canvas.readonly && this.selected(canvas) === node) this.setFontColor(canvas, node, color);
+        if (!canvas.readonly && this.selected(canvas) === node) this.setTextColor(canvas, node, color);
         close();
         if (event.detail === 0) button.focus({preventScroll: true});
       });
@@ -1639,7 +1671,18 @@ module.exports = class CanvasAuthoring extends Plugin {
       this.fontPalette.close();
     }
     let button = toolbar.querySelector('.canvas-authoring-style');
-    if (!node || node.getData().type !== 'text') { button?.remove(); toolbar.querySelector('.canvas-authoring-card-surface')?.remove(); return; }
+    let surface = toolbar.querySelector('.canvas-authoring-card-surface');
+    const refreshPosition = () => {
+      // Re-measure with the new controls while retaining the native menu contents.
+      if (canvas.menu?.menuEl === toolbar) canvas.menu.render?.(false);
+    };
+    if (!node || node.getData().type !== 'text') {
+      button?.remove();
+      surface?.remove();
+      if (button || surface) refreshPosition();
+      return;
+    }
+    const controlsChanged = !button || !surface;
     if (!button) {
       button = document.createElement('button');
       button.className = 'clickable-icon canvas-authoring-style';
@@ -1659,7 +1702,6 @@ module.exports = class CanvasAuthoring extends Plugin {
       });
       toolbar.appendChild(button);
     }
-    let surface = toolbar.querySelector('.canvas-authoring-card-surface');
     if (!surface) {
       surface = toolbar.ownerDocument.createElement('div');
       surface.className = 'canvas-authoring-card-surface';
@@ -1684,6 +1726,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       }
       toolbar.appendChild(surface);
     }
+    if (controlsChanged) refreshPosition();
     const transparent = node.getData().color === 'transparent';
     surface.classList.toggle('is-transparent', transparent);
     const thumb = surface.querySelector('.canvas-authoring-card-surface-thumb');
@@ -1753,9 +1796,102 @@ module.exports = class CanvasAuthoring extends Plugin {
   releaseConnectionUpdates() {
     for (const [edge, record] of this.connectionUpdates) {
       const canvas = edge.canvas;
-      if (canvas.edges.has(edge.id) && (canvas.isDragging || !canvas.nodes.has(edge.to.node.id))) continue;
+      if (canvas.edges.has(edge.id) && (canvas.isDragging || !canvas.nodes.has(edge.to?.node?.id))) continue;
       if (edge.update === record.wrapped) edge.update = record.original;
       this.connectionUpdates.delete(edge);
+    }
+  }
+  syncSelectionHandles(canvas) {
+    const enabled = this.settings.connectionHandleMode === 'selection';
+    const showChild = this.settings.mindMapHandles;
+    canvas.wrapperEl?.classList.toggle('canvas-authoring-selection-handles', enabled);
+    for (const [owner, record] of this.selectionHandles) {
+      if (owner.view?.containerEl?.isConnected) continue;
+      record.events.abort();
+      record.overlay.remove();
+      this.selectionHandles.delete(owner);
+    }
+    const selected = enabled && !canvas.readonly && canvas.selection.size === 1
+      ? canvas.selection.values().next().value : null;
+    const node = selected && canvas.nodes.get(selected.id) === selected &&
+      selected.getData().type !== 'group' && selected.nodeEl?.isConnected &&
+      typeof selected.onConnectionPointerdown === 'function' ? selected : null;
+    let record = this.selectionHandles.get(canvas);
+    if (record && (record.node !== node || record.showChild !== showChild ||
+        record.overlay.parentElement !== node?.nodeEl)) {
+      record.events.abort();
+      record.overlay.remove();
+      this.selectionHandles.delete(canvas);
+      record = null;
+    }
+    if (!node) return;
+    if (!record) {
+      const doc = node.nodeEl.ownerDocument, win = doc.defaultView;
+      const overlay = doc.createElement('div');
+      overlay.className = 'canvas-authoring-selected-points';
+      const events = new win.AbortController();
+      for (const side of ['top', 'right', 'bottom', 'left']) {
+        for (const kind of showChild ? ['next', 'child'] : ['next']) {
+          const button = doc.createElement('button');
+          button.className = 'canvas-node-connection-point canvas-authoring-selected-point';
+          button.type = 'button';
+          button.dataset.side = side;
+          button.dataset.kind = kind;
+          const label = kind === 'child' ? 'Add child card' : 'Add follow-up card';
+          button.setAttribute('aria-label', `${label} (${side})`);
+          let moved = false;
+          const isCurrent = () => canvas.selection.size === 1 && canvas.selection.has(node) && !canvas.readonly;
+          button.addEventListener('pointerdown', event => {
+            event.stopPropagation();
+            if (!isCurrent() || event.button !== 0 || !event.isPrimary) return;
+            moved = false;
+            const {pointerId, clientX, clientY} = event;
+            const track = new win.AbortController();
+            const stop = () => track.abort();
+            events.signal.addEventListener('abort', stop, {once: true, signal: track.signal});
+            const options = {capture: true, signal: track.signal};
+            const check = next => {
+              if (next.pointerId !== pointerId) return;
+              moved ||= Math.hypot(next.clientX - clientX, next.clientY - clientY) >= 4;
+              if (next.type !== 'pointermove') stop();
+            };
+            for (const type of ['pointermove', 'pointerup', 'pointercancel']) win.addEventListener(type, check, options);
+            win.addEventListener('blur', stop, options);
+            if (kind === 'child') this.startConnection(event, canvas, node, side, button);
+            else node.onConnectionPointerdown(event, side);
+          });
+          button.addEventListener('dblclick', event => event.stopPropagation());
+          button.addEventListener('click', event => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (isCurrent() && (event.detail === 0 || (!moved && !button.connectionDragged))) {
+              this.add(canvas, node, kind, side);
+            }
+          });
+          overlay.appendChild(button);
+        }
+      }
+      node.nodeEl.appendChild(overlay);
+      record = {node, overlay, events, showChild};
+      this.selectionHandles.set(canvas, record);
+    }
+    const width = node.nodeEl.offsetWidth;
+    const zoom = width ? node.nodeEl.getBoundingClientRect().width / width : 1;
+    if (zoom > 0) {
+      const unit = `${1 / zoom}px`;
+      if (record.overlay.style.getPropertyValue('--canvas-authoring-handle-unit') !== unit) {
+        record.overlay.style.setProperty('--canvas-authoring-handle-unit', unit);
+      }
+      for (const button of record.overlay.querySelectorAll('[data-kind="child"]')) {
+        const diameter = button.offsetWidth;
+        const side = button.dataset.side;
+        const length = side === 'left' || side === 'right' ? node.height : node.width;
+        const {center} = branchPlacement(length, diameter);
+        const offset = `${Math.max(diameter * (1 - BRANCH_PLACEMENT.allowedOverlap), center)}px`;
+        if (button.style.getPropertyValue('--canvas-authoring-along-edge') !== offset) {
+          button.style.setProperty('--canvas-authoring-along-edge', offset);
+        }
+      }
     }
   }
   syncControls(canvas) {
@@ -1772,7 +1908,7 @@ module.exports = class CanvasAuthoring extends Plugin {
     }
     const getTarget = () => {
       const node = layer.target;
-      return !canvas.readonly && typeof node?.onConnectionPointerdown === 'function' ? node : null;
+      return this.settings.mindMapHandles && !canvas.readonly && typeof node?.onConnectionPointerdown === 'function' ? node : null;
     };
     let record = this.controls.get(canvas);
     if (!record) {
@@ -1827,7 +1963,8 @@ module.exports = class CanvasAuthoring extends Plugin {
   }
   draw(edge) {
     const data = edge.getData();
-    if (!this.isConnection(data)) return;
+    const connection = this.isConnection(data);
+    if (!connection && this.settings.flowLineStyle === 'native') return;
     const edgePath = edge.path;
     if (!edgePath || !edge.from?.node || !edge.to?.node) return;
     // Path elements may be mounted in separate steps while pasted edges import.
@@ -1840,18 +1977,30 @@ module.exports = class CanvasAuthoring extends Plugin {
     };
     const a = endpoint(edge.from), b = endpoint(edge.to);
     if (!a || !b) return;
-    const path = orthogonalCanvasPath(a, b, data.fromSide, data.toSide);
+    const fromSide = edge.from.side, toSide = edge.to.side;
+    const path = connection
+      ? orthogonalCanvasPath(a, b, data.fromSide, data.toSide)
+      : mermaidFlowPath(a, b, fromSide, toSide);
     for (const element of [edgePath.display, edgePath.interaction]) {
       if (element && element.getAttribute('d') !== path) element.setAttribute('d', path);
     }
   }
   updateThemeClass() {
     document.body.classList.toggle('canvas-authoring-claude-theme', this.settings.claudeCanvasTheme);
+    document.body.classList.toggle('canvas-authoring-grid-dots',
+      this.settings.claudeCanvasTheme && this.settings.claudeCanvasGridDots);
   }
   onunload() {
     this.closeFlowchartAdjustments?.();
     this.fontPalette?.close();
-    document.body.classList.remove('canvas-authoring-claude-theme');
+    document.body.classList.remove('canvas-authoring-claude-theme', 'canvas-authoring-grid-dots');
+    document.querySelectorAll('.canvas-authoring-selection-handles').forEach(el =>
+      el.classList.remove('canvas-authoring-selection-handles'));
+    for (const {overlay, events} of this.selectionHandles.values()) {
+      events.abort();
+      overlay.remove();
+    }
+    this.selectionHandles.clear();
     for (const observer of this.menuObservers.values()) observer.disconnect();
     this.menuObservers.clear();
     for (const observer of this.editorObservers.values()) observer.disconnect();
@@ -1902,14 +2051,59 @@ class CanvasAuthoringSettingTab extends PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
+    let gridToggle;
     new Setting(containerEl)
       .setName('Claude Canvas theme')
-      .setDesc('Use a light canvas, pastel cards, and subtle connectors.')
       .addToggle(toggle => toggle
         .setValue(this.plugin.settings.claudeCanvasTheme)
         .onChange(async value => {
           this.plugin.settings.claudeCanvasTheme = value;
+          gridToggle?.setDisabled(!value);
           this.plugin.updateThemeClass();
+          await this.plugin.saveData(this.plugin.settings);
+        }));
+    new Setting(containerEl)
+      .setClass('canvas-authoring-theme-subsetting')
+      .setName('Show grid dots')
+      .addToggle(toggle => {
+        gridToggle = toggle
+          .setValue(this.plugin.settings.claudeCanvasGridDots)
+          .setDisabled(!this.plugin.settings.claudeCanvasTheme)
+          .onChange(async value => {
+            this.plugin.settings.claudeCanvasGridDots = value;
+            this.plugin.updateThemeClass();
+            await this.plugin.saveData(this.plugin.settings);
+          });
+      });
+    new Setting(containerEl)
+      .setName('Mind map handles')
+      .setDesc('Show the green handles for adding child cards.')
+      .addToggle(toggle => toggle
+        .setValue(this.plugin.settings.mindMapHandles)
+        .onChange(async value => {
+          this.plugin.settings.mindMapHandles = value;
+          this.plugin.attach();
+          await this.plugin.saveData(this.plugin.settings);
+        }));
+    new Setting(containerEl)
+      .setName('Connection handles')
+      .addDropdown(dropdown => dropdown
+        .addOptions({hover: 'On hover (original)', selection: 'When selected'})
+        .setValue(this.plugin.settings.connectionHandleMode)
+        .onChange(async value => {
+          this.plugin.settings.connectionHandleMode = value;
+          this.plugin.attach();
+          await this.plugin.saveData(this.plugin.settings);
+        }));
+    new Setting(containerEl).setName('Line styles').setHeading();
+    new Setting(containerEl)
+      .setName('Flow line')
+      .addDropdown(dropdown => dropdown
+        .addOptions(FLOW_LINE_STYLES)
+        .setValue(this.plugin.settings.flowLineStyle)
+        .onChange(async value => {
+          this.plugin.settings.flowLineStyle = value;
+          for (const edge of this.plugin.patched.keys()) edge.updatePath();
           await this.plugin.saveData(this.plugin.settings);
         }));
   }
@@ -2223,6 +2417,72 @@ function mindMapToCanvas(body) {
     x += Math.max(...layer.map(node => node.width)) / 2 + 32;
   }
   return {nodes, edges};
+}
+
+function mermaidFlowPath(a, b, fromSide, toSide) {
+  const horizontal = fromSide === 'left' || fromSide === 'right';
+  const forward = fromSide === 'right' || fromSide === 'bottom' ? 1 : -1;
+  const opposite = {left: 'right', right: 'left', top: 'bottom', bottom: 'top'};
+  const start = horizontal ? a.x : a.y;
+  const end = horizontal ? b.x : b.y;
+  const crossStart = horizontal ? a.y : a.x;
+  const crossEnd = horizontal ? b.y : b.x;
+  if (toSide !== opposite[fromSide] || (end - start) * forward <= 0) {
+    return roundedFlowPath(a, b, fromSide, toSide);
+  }
+  if (crossStart === crossEnd) return `M ${a.x} ${a.y} L ${b.x} ${b.y}`;
+
+  const point = (axis, cross) => horizontal ? `${axis} ${cross}` : `${cross} ${axis}`;
+  const middle = (start + end) / 2;
+  const halfCurve = Math.min(Math.abs(end - start) / 2, 48);
+  return `M ${a.x} ${a.y} L ${point(middle - forward * halfCurve, crossStart)}`
+    + ` C ${point(middle, crossStart)} ${point(middle, crossEnd)} ${point(middle + forward * halfCurve, crossEnd)}`
+    + ` L ${b.x} ${b.y}`;
+}
+
+function roundedFlowPath(a, b, fromSide, toSide) {
+  const vectors = {top: [0, -1], right: [1, 0], bottom: [0, 1], left: [-1, 0]};
+  const [ax, ay] = vectors[fromSide];
+  const [bx, by] = vectors[toSide];
+  const clearance = 24;
+  const start = {x: a.x + ax * clearance, y: a.y + ay * clearance};
+  const end = {x: b.x + bx * clearance, y: b.y + by * clearance};
+  let route;
+  if (fromSide === toSide) {
+    const extreme = (left, right, sign) => sign > 0 ? Math.max(left, right) : Math.min(left, right);
+    const x = extreme(start.x, end.x, ax), y = extreme(start.y, end.y, ay);
+    route = ax ? [{x, y: a.y}, {x, y: b.y}] : [{x: a.x, y}, {x: b.x, y}];
+  } else if (ax !== 0 && by !== 0) {
+    route = [start, {x: start.x, y: end.y}, end];
+  } else if (ay !== 0 && bx !== 0) {
+    route = [start, {x: end.x, y: start.y}, end];
+  } else {
+    const facing = (b.x - a.x) * ax + (b.y - a.y) * ay;
+    if (facing > 0) {
+      const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
+      route = ax ? [{x, y: a.y}, {x, y: b.y}] : [{x: a.x, y}, {x: b.x, y}];
+    } else {
+      const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
+      route = ax ? [start, {x: start.x, y}, {x: end.x, y}, end]
+        : [start, {x, y: start.y}, {x, y: end.y}, end];
+    }
+  }
+  const points = [a, ...route, b].filter((point, i, all) =>
+    i === 0 || point.x !== all[i - 1].x || point.y !== all[i - 1].y);
+  let path = `M ${a.x} ${a.y}`;
+  for (let i = 1; i < points.length - 1; i++) {
+    const [prev, point, next] = points.slice(i - 1, i + 2);
+    const dx = next.x - point.x, dy = next.y - point.y;
+    const px = prev.x - point.x, py = prev.y - point.y;
+    if (dx * py === dy * px) {
+      path += ` L ${point.x} ${point.y}`;
+      continue;
+    }
+    const r = Math.min(10, Math.hypot(px, py) / 2, Math.hypot(dx, dy) / 2);
+    path += ` L ${point.x + Math.sign(px) * r} ${point.y + Math.sign(py) * r}`
+      + ` Q ${point.x} ${point.y} ${point.x + Math.sign(dx) * r} ${point.y + Math.sign(dy) * r}`;
+  }
+  return `${path} L ${b.x} ${b.y}`;
 }
 
 function orthogonalCanvasPath(a, b, fromSide, toSide) {
