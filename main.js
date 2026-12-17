@@ -2,7 +2,7 @@ const { Plugin, Component, Notice, Menu, Modal, Setting, PluginSettingTab, setIc
 
 const DEFAULT_SETTINGS = {
   claudeCanvasTheme: true,
-  claudeCanvasGridDots: false,
+  claudeCanvasGridDots: true,
   flowLineStyle: 'native',
   mindMapHandles: true,
   connectionHandleMode: 'hover'
@@ -198,10 +198,18 @@ module.exports = class CanvasAuthoring extends Plugin {
     this.registerEvent(this.app.workspace.on('canvas:node-connection-drop-menu', (menu, source, edge) => {
       const canvas = source.canvas;
       if (canvas.readonly) return;
-      const {x, y} = edge.to.node;
-      const side = edge.to.side;
+      const showAtMouseEvent = menu.showAtMouseEvent;
+      menu.showAtMouseEvent = function(event, ...args) {
+        this.showAtMouseEvent = showAtMouseEvent;
+        // The native preview tracks pointer moves, while creation uses the release position.
+        const {x, y} = canvas.posFromEvt(event);
+        Object.assign(edge.to.node, {x, y});
+        if (edge.path?.display && edge.path?.interaction) edge.updatePath();
+        return showAtMouseEvent.call(this, event, ...args);
+      };
       menu.addItem(item => item.setTitle('Add annotation').setSection('action').setIcon('sticky-note').onClick(() => {
-        const node = this.addAnnotation(canvas, {x, y}, side);
+        const {x, y} = edge.to.node;
+        const node = this.addAnnotation(canvas, {x, y}, edge.to.side);
         // The native menu removes its unfinished edge on hide. Give the completed
         // connection a new ID so that cancellation cleanup cannot remove it.
         const connection = {...edge.getData(), id: crypto.randomUUID().replaceAll('-', '').slice(0, 16), toNode: node.id};
@@ -736,7 +744,7 @@ module.exports = class CanvasAuthoring extends Plugin {
         });
         if (applyLayout([...nodes, ...stationary, ...resizeArrangedGroups(groups, cards, nodes)], edges)) {
           status.textContent = `${nodes.length} cards arranged` +
-            (layout.usedMermaidPositions ? '' : ' · Local layout');
+            (layout.usedMermaidPositions ? '' : ' · Local layout used (Mermaid positions unavailable)');
         }
       } catch (error) {
         if (revision !== current) return;
@@ -970,7 +978,7 @@ module.exports = class CanvasAuthoring extends Plugin {
           }
           const mindMap = /^mindmap\b/.test(body);
           kind = mindMap ? 'Mind map' : direction ? `Flowchart (${direction})` : '';
-          const data = this.parseGroup(JSON.stringify(mindMap ? mindMapToCanvas(body) : mermaidToCanvas(body)));
+          const data = mindMap ? mindMapToCanvas(body) : mermaidToCanvas(body);
           message.textContent = `${kind} · Rendering preview…`;
           let matched = false;
           if (!mindMap) {
@@ -993,8 +1001,9 @@ module.exports = class CanvasAuthoring extends Plugin {
           }
           data.nodes = this.fitImportedMermaidCards(canvas, data.nodes, direction, matched);
           if (data.mermaidGroups) addMermaidGroups(data);
-          renderCanvasImportPreview(preview, data);
-          pending = data;
+          const validated = this.parseGroup(JSON.stringify(data));
+          renderCanvasImportPreview(preview, validated);
+          pending = validated;
           message.textContent = `${kind} · ${data.nodes.filter(node => node.type !== 'group').length} cards · ${data.edges.length} links` +
             (!mindMap && !matched ? ' · Using automatic Canvas placement.' : '');
           importButton.setDisabled(false);
@@ -1089,6 +1098,7 @@ module.exports = class CanvasAuthoring extends Plugin {
             if (edge.fromNode === edge.toNode) continue;
             const from = centers.get(edge.fromNode);
             const to = centers.get(edge.toNode);
+            if (!from || !to) continue;
             const dx = to.x - from.x;
             const dy = to.y - from.y;
             const across = horizontal ? Math.abs(dx) >= 1 : Math.abs(dy) < 1;
@@ -1687,8 +1697,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       button = document.createElement('button');
       button.className = 'clickable-icon canvas-authoring-style';
       button.type = 'button';
-      button.title = 'Text color';
-      button.setAttribute('aria-label', 'Text color');
+      setTooltip(button, 'Text color', {placement: 'top'});
       button.setAttribute('aria-expanded', 'false');
       setIcon(button, 'type');
       button.addEventListener('pointerdown', event => {
@@ -1706,7 +1715,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       surface = toolbar.ownerDocument.createElement('div');
       surface.className = 'canvas-authoring-card-surface';
       surface.setAttribute('role', 'group');
-      surface.setAttribute('aria-label', 'Card style');
+      setTooltip(surface, 'Card style', {placement: 'top'});
       surface.createSpan({cls: 'canvas-authoring-card-surface-thumb', attr: {'aria-hidden': 'true'}});
       surface.addEventListener('pointerdown', event => event.stopPropagation());
       surface.addEventListener('keydown', event => event.stopPropagation());
@@ -1814,7 +1823,7 @@ module.exports = class CanvasAuthoring extends Plugin {
     const selected = enabled && !canvas.readonly && canvas.selection.size === 1
       ? canvas.selection.values().next().value : null;
     const node = selected && canvas.nodes.get(selected.id) === selected &&
-      selected.getData().type !== 'group' && selected.nodeEl?.isConnected &&
+      selected.nodeEl?.isConnected &&
       typeof selected.onConnectionPointerdown === 'function' ? selected : null;
     let record = this.selectionHandles.get(canvas);
     if (record && (record.node !== node || record.showChild !== showChild ||
@@ -1830,6 +1839,7 @@ module.exports = class CanvasAuthoring extends Plugin {
       const overlay = doc.createElement('div');
       overlay.className = 'canvas-authoring-selected-points';
       const events = new win.AbortController();
+      const isGroup = node.getData().type === 'group';
       for (const side of ['top', 'right', 'bottom', 'left']) {
         for (const kind of showChild ? ['next', 'child'] : ['next']) {
           const button = doc.createElement('button');
@@ -1837,7 +1847,9 @@ module.exports = class CanvasAuthoring extends Plugin {
           button.type = 'button';
           button.dataset.side = side;
           button.dataset.kind = kind;
-          const label = kind === 'child' ? 'Add child card' : 'Add follow-up card';
+          const label = isGroup
+            ? (kind === 'child' ? 'Drag to connect without an arrow' : 'Drag to connect with an arrow')
+            : (kind === 'child' ? 'Add child card' : 'Add follow-up card');
           button.setAttribute('aria-label', `${label} (${side})`);
           let moved = false;
           const isCurrent = () => canvas.selection.size === 1 && canvas.selection.has(node) && !canvas.readonly;
@@ -1864,7 +1876,7 @@ module.exports = class CanvasAuthoring extends Plugin {
           button.addEventListener('click', event => {
             event.preventDefault();
             event.stopPropagation();
-            if (isCurrent() && (event.detail === 0 || (!moved && !button.connectionDragged))) {
+            if (!isGroup && isCurrent() && (event.detail === 0 || (!moved && !button.connectionDragged))) {
               this.add(canvas, node, kind, side);
             }
           });
@@ -1961,6 +1973,19 @@ module.exports = class CanvasAuthoring extends Plugin {
       button.style.setProperty('--branch-edge-offset', `${center - diameter / 2}px`);
     }
   }
+  refreshFlowLines() {
+    this.app.workspace.iterateAllLeaves(leaf => {
+      const canvas = leaf.view?.canvas;
+      if (!canvas) return;
+      for (const edge of canvas.edges.values()) {
+        // Obsidian initializes SVG paths lazily for edges outside the viewport.
+        if (!edge.path?.display || !edge.path?.interaction ||
+            !edge.from?.node || !edge.to?.node || this.isConnection(edge.getData())) continue;
+        edge.updatePath();
+        if (!this.patched.has(edge)) this.draw(edge);
+      }
+    });
+  }
   draw(edge) {
     const data = edge.getData();
     const connection = this.isConnection(data);
@@ -1969,7 +1994,6 @@ module.exports = class CanvasAuthoring extends Plugin {
     if (!edgePath || !edge.from?.node || !edge.to?.node) return;
     // Path elements may be mounted in separate steps while pasted edges import.
     // Cache the path object once and skip whichever SVG element is not ready yet.
-    // Use actual card edges, not the native Bezier's offset control endpoints.
     const endpoint = end => {
       const box = end.node.getBBox();
       const x = (box.minX + box.maxX) / 2, y = (box.minY + box.maxY) / 2;
@@ -1980,7 +2004,12 @@ module.exports = class CanvasAuthoring extends Plugin {
     const fromSide = edge.from.side, toSide = edge.to.side;
     const path = connection
       ? orthogonalCanvasPath(a, b, data.fromSide, data.toSide)
-      : mermaidFlowPath(a, b, fromSide, toSide);
+      // Native arrowheads are separate polygons. End the stroke inside their base.
+      : mermaidFlowPath(
+          edge.from.end === 'arrow' ? edge.bezier?.from : a,
+          edge.to.end === 'arrow' ? edge.bezier?.to : b,
+          fromSide, toSide);
+    if (!path) return;
     for (const element of [edgePath.display, edgePath.interaction]) {
       if (element && element.getAttribute('d') !== path) element.setAttribute('d', path);
     }
@@ -2103,7 +2132,7 @@ class CanvasAuthoringSettingTab extends PluginSettingTab {
         .setValue(this.plugin.settings.flowLineStyle)
         .onChange(async value => {
           this.plugin.settings.flowLineStyle = value;
-          for (const edge of this.plugin.patched.keys()) edge.updatePath();
+          this.plugin.refreshFlowLines();
           await this.plugin.saveData(this.plugin.settings);
         }));
   }
@@ -2123,7 +2152,7 @@ function mermaidToCanvas(source) {
   const membership = new Map();
   const edges = [];
   // Consume complete node and edge labels before looking for statement separators.
-  const nodePattern = /([\p{L}\p{N}_][\p{L}\p{N}_-]*?)(?=-->|---|<-->|==>|-\.->|--[ \t]|-\.[ \t]|[\s;[({]|$)(?:(?:\[\[("[^"]*"|[^\]\n]+)\]\]|\[("[^"]*"|[^\]\n]+)\]|\(\(("[^"]*"|[^)\n]+)\)\)|\(("[^"]*"|[^)\n]+)\)|\{("[^"]*"|[^}\n]+)\}))?/uy;
+  const nodePattern = /([\p{L}\p{N}_][\p{L}\p{N}_-]*?)(?=-->|---|<-->|==>|-\.->|--[ \t]|-\.[ \t]|[\s;&[({]|$)(?:(?:\[\[("[^"]*"|[^\]\n]+)\]\]|\[("[^"]*"|[^\]\n]+)\]|\(\(("[^"]*"|[^)\n]+)\)\)|\(("[^"]*"|[^)\n]+)\)|\{("[^"]*"|[^}\n]+)\}))?/uy;
   const connector = /(<-->|-->|---|==>|-\.->)(?:[ \t]*\|([^|\r\n]*)\|)?/y;
   const labeledConnector = /--[ \t]+("[^"\r\n]*"|[^";\r\n]+?)[ \t]+(-->|---)|-\.[ \t]+("[^"\r\n]*"|[^";\r\n]+?)[ \t]+(\.->|\.-)/y;
   let cursor = 0;
@@ -2151,6 +2180,17 @@ function mermaidToCanvas(source) {
     if (stack.length && (label !== undefined || !membership.has(id))) membership.set(id, stack.at(-1));
     return id;
   };
+  const readNodeList = () => {
+    const ids = [readNode()];
+    skipSpaces();
+    while (body[cursor] === '&') {
+      cursor++;
+      skipSpaces();
+      ids.push(readNode());
+      skipSpaces();
+    }
+    return ids;
+  };
   while (cursor < body.length) {
     skipSpaces();
     if (cursor === body.length) break;
@@ -2161,15 +2201,15 @@ function mermaidToCanvas(source) {
     if (body[cursor] === ';' || body[cursor] === '\n') { cursor++; continue; }
     if (cursor === body.length) break;
 
-    const declaration = /(?:subgraph[ \t]+([^;\r\n]+)|end|direction[ \t]+(?:TB|TD|BT|LR|RL)|(?:classDef|class|style|linkStyle)[ \t]+[^;\r\n]+)(?=[ \t]*(?:[;\r\n]|$))/y;
+    const declaration = /(?:subgraph[ \t]+((?:"[^"\r\n]*"|[^";\r\n])+)|end|direction[ \t]+(?:TB|TD|BT|LR|RL)|(?:classDef|class|style|linkStyle)[ \t]+[^;\r\n]+)(?=[ \t]*(?:[;\r\n]|$))/y;
     declaration.lastIndex = cursor;
     const control = declaration.exec(body);
     if (control) {
       if (control[1]) {
         const title = control[1].replace(/[ \t]+%%.*$/, '').trim();
-        const named = title.match(/^[^\s\[]+\s*\[(.*)\]$/);
+        const named = title.match(/^([^\s\[]+)\s*\[(.*)\]$/);
         stack.push(groups.length);
-        groups.push({label: clean(named?.[1] ?? title), parent: stack.at(-2) ?? null});
+        groups.push({sourceId: named?.[1] ?? title, label: clean(named?.[2] ?? title), parent: stack.at(-2) ?? null});
       } else if (control[0].trim() === 'end') {
         if (!stack.length) fail();
         stack.pop();
@@ -2180,7 +2220,7 @@ function mermaidToCanvas(source) {
       continue;
     }
 
-    let fromNode = readNode();
+    let sources = readNodeList();
     while (cursor < body.length) {
       skipSpaces();
       if (cursor === body.length || body[cursor] === ';' || body[cursor] === '\n' || body.startsWith('%%', cursor)) break;
@@ -2190,24 +2230,29 @@ function mermaidToCanvas(source) {
       if (!link) fail();
       cursor = inlineLabel ? labeledConnector.lastIndex : connector.lastIndex;
       skipSpaces();
-      const toNode = readNode();
+      const targets = readNodeList();
       const arrow = inlineLabel ? (link[2] ?? link[4]) : link[1];
       const label = inlineLabel ? (link[1] ?? link[3]) : link[2];
-      edges.push({
+      for (const fromNode of sources) for (const toNode of targets) edges.push({
         id: String(edges.length), fromNode, toNode,
         fromEnd: arrow === '<-->' ? 'arrow' : 'none',
         toEnd: arrow === '---' || arrow === '.-' ? 'none' : 'arrow',
         ...(label === undefined ? {} : {label: clean(label)})
       });
-      fromNode = toNode;
+      sources = targets;
     }
   }
   if (stack.length) throw new Error('A Mermaid subgraph is missing its closing end.');
+  for (const {sourceId} of groups) {
+    nodes.delete(sourceId);
+    membership.delete(sourceId);
+  }
+  const cardEdges = edges.filter(edge => nodes.has(edge.fromNode) && nodes.has(edge.toNode));
   if (!nodes.size) throw new Error('The flowchart contains no cards.');
 
   const outgoing = new Map([...nodes.keys()].map(id => [id, []]));
   const incoming = new Set();
-  for (const edge of edges) {
+  for (const edge of cardEdges) {
     outgoing.get(edge.fromNode).push(edge.toNode);
     incoming.add(edge.toNode);
   }
@@ -2251,7 +2296,7 @@ function mermaidToCanvas(source) {
   const reversed = direction === 'RL' || direction === 'BT';
   const layers = [];
   const neighbors = new Map([...nodes.keys()].map(id => [id, new Set()]));
-  for (const edge of edges) {
+  for (const edge of cardEdges) {
     neighbors.get(edge.fromNode).add(edge.toNode);
     neighbors.get(edge.toNode).add(edge.fromNode);
   }
@@ -2305,7 +2350,7 @@ function mermaidToCanvas(source) {
     primary += primarySize + rankGap;
   }
 
-  for (const edge of edges) {
+  for (const edge of cardEdges) {
     const from = byId.get(edge.fromNode);
     const to = byId.get(edge.toNode);
     const dx = (to.x + to.width / 2) - (from.x + from.width / 2);
@@ -2331,8 +2376,9 @@ function addMermaidGroups(data) {
   const {mermaidGroups} = data;
   const members = mermaidGroups.map(group => group.members.map(id => cards.get(id)));
   const frames = [];
+  const groupIds = new Map();
   for (let index = mermaidGroups.length - 1; index >= 0; index--) {
-    const {label, parent} = mermaidGroups[index];
+    const {sourceId, label, parent} = mermaidGroups[index];
     const children = members[index];
     if (!children.length) continue;
     const x = Math.min(...children.map(node => node.x)) - 24;
@@ -2343,10 +2389,20 @@ function addMermaidGroups(data) {
       width: Math.max(...children.map(node => node.x + node.width)) - x + 24,
       height: Math.max(...children.map(node => node.y + node.height)) - y + 24};
     cards.set(id, frame);
+    groupIds.set(sourceId, id);
     frames.push(frame);
     if (parent !== null) members[parent].push(frame);
   }
   data.nodes = [...frames.reverse(), ...data.nodes];
+  for (const edge of data.edges) {
+    if (edge.fromSide && edge.toSide) continue;
+    edge.fromNode = groupIds.get(edge.fromNode) ?? edge.fromNode;
+    edge.toNode = groupIds.get(edge.toNode) ?? edge.toNode;
+    const from = cards.get(edge.fromNode);
+    const to = cards.get(edge.toNode);
+    if (!from || !to) throw new Error('A Mermaid link refers to an empty subgraph.');
+    Object.assign(edge, nearbyAssociationSides(from, to, edge));
+  }
 }
 
 function unwrapMermaid(source) {
@@ -2420,53 +2476,56 @@ function mindMapToCanvas(body) {
 }
 
 function mermaidFlowPath(a, b, fromSide, toSide) {
+  if (!a || !b) return null;
   const horizontal = fromSide === 'left' || fromSide === 'right';
-  const forward = fromSide === 'right' || fromSide === 'bottom' ? 1 : -1;
-  const opposite = {left: 'right', right: 'left', top: 'bottom', bottom: 'top'};
+  const targetHorizontal = toSide === 'left' || toSide === 'right';
+  const sign = side => side === 'right' || side === 'bottom' ? 1 : -1;
   const start = horizontal ? a.x : a.y;
   const end = horizontal ? b.x : b.y;
   const crossStart = horizontal ? a.y : a.x;
   const crossEnd = horizontal ? b.y : b.x;
-  if (toSide !== opposite[fromSide] || (end - start) * forward <= 0) {
-    return roundedFlowPath(a, b, fromSide, toSide);
+  const forward = sign(fromSide);
+  const run = (end - start) * forward;
+  const point = (axis, cross) => horizontal ? {x: axis, y: cross} : {x: cross, y: axis};
+  const coords = ({x, y}) => `${x} ${y}`;
+
+  if (horizontal === targetHorizontal && fromSide !== toSide) {
+    // Leave native routing in place when the arrow bases face away or cross.
+    if (run <= 0) return null;
+    if (crossStart === crossEnd) return `M ${coords(a)} L ${coords(b)}`;
+    const middle = (start + end) / 2;
+    const crossDistance = Math.abs(crossEnd - crossStart);
+    if (crossDistance >= 2 * run) {
+      const radius = Math.min(24, run / 4);
+      const rail = start + forward * run * 0.4;
+      const crossSign = Math.sign(crossEnd - crossStart);
+      return `M ${coords(a)} L ${coords(point(rail - forward * radius, crossStart))}`
+        + ` Q ${coords(point(rail, crossStart))} ${coords(point(rail, crossStart + crossSign * radius))}`
+        + ` L ${coords(point(rail, crossEnd - crossSign * radius))}`
+        + ` Q ${coords(point(rail, crossEnd))} ${coords(point(rail + forward * radius, crossEnd))}`
+        + ` L ${coords(b)}`;
+    }
+    // Keep the stroke aligned with native arrowheads before starting the bend.
+    const leadLength = Math.min(run / 4, crossDistance > run ? 20 : 10);
+    const width = Math.max(64, Math.min(160, crossDistance * 0.65));
+    const halfCurve = Math.min(run / 2 - leadLength, width / 2);
+    const curveStart = point(middle - forward * halfCurve, crossStart);
+    const curveEnd = point(middle + forward * halfCurve, crossEnd);
+    return `M ${coords(a)} L ${coords(curveStart)}`
+      + ` C ${coords(point(middle, crossStart))} ${coords(point(middle, crossEnd))} ${coords(curveEnd)}`
+      + ` L ${coords(b)}`;
   }
-  if (crossStart === crossEnd) return `M ${a.x} ${a.y} L ${b.x} ${b.y}`;
 
-  const point = (axis, cross) => horizontal ? `${axis} ${cross}` : `${cross} ${axis}`;
-  const middle = (start + end) / 2;
-  const halfCurve = Math.min(Math.abs(end - start) / 2, 48);
-  return `M ${a.x} ${a.y} L ${point(middle - forward * halfCurve, crossStart)}`
-    + ` C ${point(middle, crossStart)} ${point(middle, crossEnd)} ${point(middle + forward * halfCurve, crossEnd)}`
-    + ` L ${b.x} ${b.y}`;
-}
-
-function roundedFlowPath(a, b, fromSide, toSide) {
-  const vectors = {top: [0, -1], right: [1, 0], bottom: [0, 1], left: [-1, 0]};
-  const [ax, ay] = vectors[fromSide];
-  const [bx, by] = vectors[toSide];
-  const clearance = 24;
-  const start = {x: a.x + ax * clearance, y: a.y + ay * clearance};
-  const end = {x: b.x + bx * clearance, y: b.y + by * clearance};
   let route;
   if (fromSide === toSide) {
-    const extreme = (left, right, sign) => sign > 0 ? Math.max(left, right) : Math.min(left, right);
-    const x = extreme(start.x, end.x, ax), y = extreme(start.y, end.y, ay);
-    route = ax ? [{x, y: a.y}, {x, y: b.y}] : [{x: a.x, y}, {x: b.x, y}];
-  } else if (ax !== 0 && by !== 0) {
-    route = [start, {x: start.x, y: end.y}, end];
-  } else if (ay !== 0 && bx !== 0) {
-    route = [start, {x: end.x, y: start.y}, end];
+    if (crossStart === crossEnd) return null;
+    const outside = forward * (Math.max(start * forward, end * forward) + 24);
+    route = [point(outside, crossStart), point(outside, crossEnd)];
   } else {
-    const facing = (b.x - a.x) * ax + (b.y - a.y) * ay;
-    if (facing > 0) {
-      const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
-      route = ax ? [{x, y: a.y}, {x, y: b.y}] : [{x: a.x, y}, {x: b.x, y}];
-    } else {
-      const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
-      route = ax ? [start, {x: start.x, y}, {x: end.x, y}, end]
-        : [start, {x, y: start.y}, {x, y: end.y}, end];
-    }
+    if (run <= 0 || (crossStart - crossEnd) * sign(toSide) <= 0) return null;
+    route = [point(end, crossStart)];
   }
+
   const points = [a, ...route, b].filter((point, i, all) =>
     i === 0 || point.x !== all[i - 1].x || point.y !== all[i - 1].y);
   let path = `M ${a.x} ${a.y}`;
@@ -2601,7 +2660,7 @@ function canvasToMermaid({nodes, edges}, preferredDirection) {
   const declare = (node, indent) => {
     const id = ids.get(node.id);
     if (node.type === 'group') {
-      lines.push(`${indent}subgraph ${id}["${escapeLabel(node.label || 'Group')}"]`);
+      lines.push(`${indent}subgraph ${id}["${escapeLabel(node.label || 'Group')}"]`, `${indent}  direction ${direction === 'TD' ? 'TB' : direction}`);
       for (const child of children.get(node)) declare(child, indent + '  ');
       lines.push(`${indent}end`);
       return;
@@ -2618,6 +2677,18 @@ function canvasToMermaid({nodes, edges}, preferredDirection) {
     // Reverse source-only arrows so the output also works with parsers that accept only forward arrows.
     if (arrow === '<--') lines.push(`  ${ids.get(edge.toNode)} -->${label} ${ids.get(edge.fromNode)}`);
     else lines.push(`  ${ids.get(edge.fromNode)} ${arrow}${label} ${ids.get(edge.toNode)}`);
+  }
+  const palette = new Map([
+    ['1', '#cf5556'], ['2', '#d98836'], ['3', '#bb9a32'],
+    ['4', '#559450'], ['5', '#4b9c94'], ['6', '#8472bb']
+  ]);
+  for (const node of nodes) {
+    const color = palette.get(node.color) ?? node.color;
+    if (typeof color !== 'string' || !/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(color)) continue;
+    const hex = color.length === 4 ? [...color.slice(1)].map(digit => digit.repeat(2)).join('') : color.slice(1);
+    const fill = hex.match(/../g).map(channel =>
+      Math.round(255 * 0.78 + parseInt(channel, 16) * 0.22).toString(16).padStart(2, '0')).join('');
+    lines.push(`  style ${ids.get(node.id)} fill:#${fill},stroke:${color},color:#27272a`);
   }
   return [...lines, '```'].join('\n');
 }
